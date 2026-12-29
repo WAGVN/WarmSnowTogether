@@ -15,7 +15,7 @@ namespace WarmSnowTogether.Core
   // [WST NetSync v1] Plugin entry point (owner: lead).
   // Awake: logger + UI + network facade (Steam P2P / lobby / role).
   // Start: activate the world/player/enemy sync managers.
-  [BepInPlugin("com.llamerrr.WarmSnowTogether", "Warm Snow Together", "1.0.0")]
+  [BepInPlugin("com.llamerrr.WarmSnowTogether", "Warm Snow Together", "1.1.0")]
   public class WarmSnowTogetherMod : BaseUnityPlugin
   {
     public static WarmSnowTogetherMod Instance { get; private set; }
