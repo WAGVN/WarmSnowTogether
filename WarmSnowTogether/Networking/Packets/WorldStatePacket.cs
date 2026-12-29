@@ -8,7 +8,7 @@ namespace WarmSnowTogether.Networking.Packets
   public class WorldStatePacket : INetworkPacket
   {
     public PacketType Type => PacketType.WorldState;
-    public string RoomIdentifier; 
+    public string RoomIdentifier;
     public Vector2 Position;
     public float Rotation;
 
@@ -22,7 +22,7 @@ namespace WarmSnowTogether.Networking.Packets
 
     public void Deserialize(BinaryReader reader)
     {
-      // 读取顺序必须和Serialize完全保持一致！
+      // 璇诲彇椤哄簭蹇呴』鍜孲erialize瀹屽叏淇濇寔涓�鑷达紒
       RoomIdentifier = reader.ReadString();
       Position = new Vector2(reader.ReadSingle(), reader.ReadSingle());
       Rotation = reader.ReadSingle();

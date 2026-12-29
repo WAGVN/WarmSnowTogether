@@ -34,13 +34,19 @@ namespace WarmSnowTogether.Networking
     private List<ulong> _connectedClients = new List<ulong>();
     private Dictionary<ulong, ulong> _clientPlayerIds = new Dictionary<ulong, ulong>();
     private SteamP2PManager _p2p;
-    private float _nextPositionSendTime;
-    private const float PositionSendInterval = 0.25f;
+    private readonly PositionSyncThrottle _positionThrottle = new PositionSyncThrottle();
     private const float BaseSpawnOffsetX = 1.2f;
     // Lobby is 4 players max; this is only a safety net against forged ConnectionRequests.
     private const int MaxConnectedClients = 8;
     // Throttle for "position packet from an unknown peer" warnings (4 packets/s per client).
     private float _nextUnknownSenderLogTime;
+
+    public int ConnectedClientCount => _connectedClients.Count;
+
+    public bool IsConnectedClient(ulong steamId)
+    {
+      return steamId != 0UL && _connectedClients.Contains(steamId);
+    }
 
     public void Initialise()
     {
@@ -60,9 +66,7 @@ namespace WarmSnowTogether.Networking
     public void Update()
     {
       if (_connectedClients.Count == 0) return;
-      if (Time.realtimeSinceStartup < _nextPositionSendTime) return;
 
-      _nextPositionSendTime = Time.realtimeSinceStartup + PositionSendInterval;
       ulong localId;
       try
       {
@@ -77,7 +81,8 @@ namespace WarmSnowTogether.Networking
         localId = _p2p != null ? _p2p.LocalSteamID : 0UL;
       }
 
-      var packet = PlayerManager.Instance.CreateLocalPositionPacket(localId);
+      if (localId == 0UL) return;
+      var packet = _positionThrottle.TryCreateDuePacket(localId, Time.realtimeSinceStartup);
       if (packet != null)
       {
         Broadcast(packet, reliable: false);
@@ -108,6 +113,7 @@ namespace WarmSnowTogether.Networking
       }
       _connectedClients.Clear();
       _clientPlayerIds.Clear();
+      _positionThrottle.Reset();
       PlayerManager.Instance.ClearAll();
       Debug.Log("[WST] Host shutdown complete.");
     }
@@ -119,6 +125,7 @@ namespace WarmSnowTogether.Networking
 
     private void AcceptP2PSession(ulong playerId)
     {
+      _p2p?.CancelPendingSessionClose(playerId);
       try
       {
         if (SteamReflectionHelper.AcceptP2PSessionMethod != null)
@@ -182,10 +189,12 @@ namespace WarmSnowTogether.Networking
 
       // ---- [WST NetSync v1] initial world state push, in this order: scene -> enemies -> avatar ----
       Vector2 hostPosition = Vector2.zero;
+      float hostRotation = 0f;
       var localPlayer = PlayerManager.Instance.LocalPlayer;
       if (localPlayer != null)
       {
         hostPosition = localPlayer.transform.position;
+        hostRotation = localPlayer.transform.eulerAngles.z;
       }
 
       // Requirement 1: the client loads the host's current Unity scene.
@@ -197,6 +206,47 @@ namespace WarmSnowTogether.Networking
 
       // [WST Loot Sync v1] host-authoritative drops the client can see / pick up (same single copy).
       LootSyncManager.Instance?.SendSnapshotTo(transportId);
+
+      // Inform the joining client about the host and any existing teammates so 3+ player lobbies
+      // render everyone immediately.
+      ulong hostSteamId = 0UL;
+      try
+      {
+        hostSteamId = _p2p != null && _p2p.LocalSteamID != 0UL
+            ? _p2p.LocalSteamID
+            : SteamReflectionHelper.GetLocalSteamId();
+      }
+      catch (Exception)
+      {
+        hostSteamId = _p2p != null ? _p2p.LocalSteamID : 0UL;
+      }
+      if (hostSteamId != 0UL)
+      {
+        SendPacket(transportId, new PlayerJoinPacket
+        {
+          PlayerId = hostSteamId,
+          Position = hostPosition,
+          Rotation = hostRotation
+        }, reliable: true);
+      }
+
+      for (int i = 0; i < _connectedClients.Count; i++)
+      {
+        ulong existingTransportId = _connectedClients[i];
+        if (existingTransportId == transportId) continue;
+        ulong existingPlayerId = _clientPlayerIds.TryGetValue(existingTransportId, out ulong mappedId) && mappedId != 0UL
+            ? mappedId
+            : existingTransportId;
+        Vector2 existingPos = hostPosition;
+        float existingRot = 0f;
+        PlayerManager.Instance.TryGetRemotePlayerTransform(existingPlayerId, out existingPos, out existingRot);
+        SendPacket(transportId, new PlayerJoinPacket
+        {
+          PlayerId = existingPlayerId,
+          Position = existingPos,
+          Rotation = existingRot
+        }, reliable: true);
+      }
 
       // Requirement 2: the host renders the client's avatar right away, before the first position
       // packet. Offset it sideways so 3+ players do not all stand on the same pixel.

@@ -47,8 +47,9 @@ namespace WarmSnowTogether.Networking.Entities
 {
   public class EnemySyncManager : MonoBehaviour
   {
-    // Host snapshot / state broadcast rate (5 Hz).
-    private const float SyncInterval = 0.2f;
+    // Host snapshot / state broadcast rate (10 Hz active, 1 Hz heartbeat when stationary).
+    private const float SyncInterval = 0.1f;
+    private const float StateHeartbeatInterval = 1.0f;
     // Client interpolation factor for copies (same order of magnitude as the old mod code).
     private const float LerpFactor = 15f;
     // Copies that are further away than this snap instead of interpolating (spawn / teleport).
@@ -100,6 +101,11 @@ namespace WarmSnowTogether.Networking.Entities
       public int InstanceId;
       public int SpawnedMonsterId;
       public float InactiveSince;
+      public Vector2 LastSentPos;
+      public float LastSentRot;
+      public float LastSentHp;
+      public float LastSentMaxHp;
+      public float LastStateSendTime;
     }
 
     // Client side passive copy of one host enemy.
@@ -107,6 +113,7 @@ namespace WarmSnowTogether.Networking.Entities
     {
       public GameObject GameObject;
       public EnemyControl Control;
+      public int InstanceId;
       public Vector3 TargetPosition;
       public float TargetRotation;
       public float TargetHealth;
@@ -123,6 +130,8 @@ namespace WarmSnowTogether.Networking.Entities
     private readonly Dictionary<int, int> _hostIds = new Dictionary<int, int>();
     // client: enemy id -> passive copy.
     private readonly Dictionary<int, ClientCopy> _clientCopies = new Dictionary<int, ClientCopy>();
+    // client: Unity instance id -> enemy id (O(1) reverse lookup in ResolveNetId).
+    private readonly Dictionary<int, int> _clientCopyIds = new Dictionary<int, int>();
     // client: inert stand-ins returned to vanilla spawn call sites whose spawn we suppressed.
     private readonly List<GameObject> _blockedSpawnDummies = new List<GameObject>();
     // Scratch list reused by the update loops (no per-tick allocations, no LINQ in Update).
@@ -148,14 +157,25 @@ namespace WarmSnowTogether.Networking.Entities
 
     private void Awake()
     {
-      DontDestroyOnLoad(gameObject);
-      SceneManager.sceneLoaded += OnSceneLoaded;
-      Logger.LogInfo("[WST] EnemySyncManager created (host authority / client passive copies).");
+      if (_instance == null)
+      {
+        _instance = this;
+        DontDestroyOnLoad(gameObject);
+        SceneManager.sceneLoaded += OnSceneLoaded;
+        Logger.LogInfo("[WST] EnemySyncManager created (host authority / client passive copies).");
+      }
+      else if (_instance != this)
+      {
+        Destroy(gameObject);
+      }
     }
 
     private void OnDestroy()
     {
-      SceneManager.sceneLoaded -= OnSceneLoaded;
+      if (_instance == this)
+      {
+        SceneManager.sceneLoaded -= OnSceneLoaded;
+      }
     }
 
     // ------------------------------------------------------------------ lifecycle
@@ -254,7 +274,8 @@ namespace WarmSnowTogether.Networking.Entities
         RemoveHostEnemy(_removeBuffer[i], true);
       }
 
-      // 2) Register new enemies (spawn packet) and push a state packet for every live enemy.
+      // 2) Register new enemies (spawn packet) and push state updates when changed or heartbeat due.
+      float now = Time.unscaledTime;
       for (int i = 0; i < monsters.Enemys.Count; i++)
       {
         GameObject enemyObject = monsters.Enemys[i];
@@ -268,12 +289,38 @@ namespace WarmSnowTogether.Networking.Entities
         if (isNew)
         {
           BroadCastSpawn(enemyId);
+          continue;
         }
-        if (enemyObject.activeInHierarchy)
+        if (enemyObject.activeInHierarchy && _hostEnemies.TryGetValue(enemyId, out HostEnemy tracked) && ShouldBroadcastState(tracked, now))
         {
           BroadCastState(enemyId);
         }
       }
+    }
+
+    private static bool ShouldBroadcastState(HostEnemy tracked, float now)
+    {
+      if (tracked == null || tracked.GameObject == null) return false;
+      if (now - tracked.LastStateSendTime >= StateHeartbeatInterval) return true;
+
+      Transform enemyTransform = tracked.GameObject.transform;
+      Vector2 curPos = new Vector2(enemyTransform.position.x, enemyTransform.position.y);
+      if ((curPos - tracked.LastSentPos).sqrMagnitude > 0.0025f) return true;
+
+      float curRot = enemyTransform.eulerAngles.z;
+      if (Mathf.Abs(Mathf.DeltaAngle(tracked.LastSentRot, curRot)) > 0.5f) return true;
+
+      Parameter parameter = tracked.Control != null ? tracked.Control.enemyParameter : null;
+      if (parameter != null)
+      {
+        float curHp = parameter.HP;
+        float curMaxHp = parameter.MAX_HP > 0.5f ? parameter.MAX_HP : 1f;
+        if (Mathf.Abs(curHp - tracked.LastSentHp) > 0.01f || Mathf.Abs(curMaxHp - tracked.LastSentMaxHp) > 0.01f)
+        {
+          return true;
+        }
+      }
+      return false;
     }
 
     private int EnsureHostEnemyRegistered(GameObject enemyObject, EnemyControl control)
@@ -346,7 +393,9 @@ namespace WarmSnowTogether.Networking.Entities
       if (!_hostEnemies.TryGetValue(enemyId, out tracked)) return;
       try
       {
-        host.Broadcast(BuildSpawnPacket(enemyId, tracked), 0UL, true);
+        EnemySpawnPacket packet = BuildSpawnPacket(enemyId, tracked);
+        host.Broadcast(packet, 0UL, true);
+        RecordSentState(tracked, packet.Position, packet.Rotation, packet.Health, packet.MaxHealth);
         Logger.LogDebug("[WST] EnemySync: spawn broadcast id=" + enemyId + " monsterId=" + tracked.SpawnedMonsterId);
       }
       catch (Exception ex)
@@ -363,12 +412,24 @@ namespace WarmSnowTogether.Networking.Entities
       if (!_hostEnemies.TryGetValue(enemyId, out tracked)) return;
       try
       {
-        host.Broadcast(BuildStatePacket(enemyId, tracked), 0UL, false);
+        EnemyStatePacket packet = BuildStatePacket(enemyId, tracked);
+        host.Broadcast(packet, 0UL, false);
+        RecordSentState(tracked, packet.Position, packet.Rotation, packet.Health, packet.MaxHealth);
       }
       catch (Exception ex)
       {
         LogBroadcastError("[WST] EnemySync: failed to broadcast EnemyState for " + enemyId, ex);
       }
+    }
+
+    private static void RecordSentState(HostEnemy tracked, Vector2 pos, float rot, float hp, float maxHp)
+    {
+      if (tracked == null) return;
+      tracked.LastSentPos = pos;
+      tracked.LastSentRot = rot;
+      tracked.LastSentHp = hp;
+      tracked.LastSentMaxHp = maxHp;
+      tracked.LastStateSendTime = Time.unscaledTime;
     }
 
     private static EnemySpawnPacket BuildSpawnPacket(int enemyId, HostEnemy tracked)
@@ -447,8 +508,9 @@ namespace WarmSnowTogether.Networking.Entities
           HostEnemy tracked;
           if (!_hostEnemies.TryGetValue(enemyId, out tracked)) continue;
 
-          network.SendPacket(targetSteamId, BuildSpawnPacket(enemyId, tracked), true);
-          network.SendPacket(targetSteamId, BuildStatePacket(enemyId, tracked), false);
+          EnemySpawnPacket spawnPacket = BuildSpawnPacket(enemyId, tracked);
+          network.SendPacket(targetSteamId, spawnPacket, true);
+          RecordSentState(tracked, spawnPacket.Position, spawnPacket.Rotation, spawnPacket.Health, spawnPacket.MaxHealth);
           sent++;
         }
         Logger.LogInfo("[WST] EnemySync: snapshot sent to " + targetSteamId + " with " + sent + " enemies.");
@@ -553,7 +615,7 @@ namespace WarmSnowTogether.Networking.Entities
       if (_clientCopies.Count == 0) return;
 
       float deltaTime = Time.deltaTime;
-      float lerp = Mathf.Clamp01(deltaTime * LerpFactor);
+      float lerp = 1f - Mathf.Exp(-LerpFactor * deltaTime);
       _removeBuffer.Clear();
       bool requestSnapshot = false;
 
@@ -681,6 +743,12 @@ namespace WarmSnowTogether.Networking.Entities
           Logger.LogWarning("[WST] EnemySync: EnemySpawn with unknown MonsterId " + packet.MonsterId + "; ignored.");
           return;
         }
+        if (!IsFinite(packet.Position.x) || !IsFinite(packet.Position.y) || !IsFinite(packet.Rotation)
+            || !IsFinite(packet.Health) || !IsFinite(packet.MaxHealth))
+        {
+          Logger.LogWarning("[WST] EnemySync: EnemySpawn with non-finite values for id=" + packet.EnemyId + "; ignored.");
+          return;
+        }
 
         Vector3 spawnPosition = new Vector3(packet.Position.x, packet.Position.y, 0f);
         GameObject enemyObject = null;
@@ -708,6 +776,7 @@ namespace WarmSnowTogether.Networking.Entities
         ClientCopy copy = new ClientCopy();
         copy.GameObject = enemyObject;
         copy.Control = enemyObject.GetComponent<EnemyControl>();
+        copy.InstanceId = enemyObject.GetInstanceID();
         copy.TargetPosition = spawnPosition;
         copy.TargetRotation = packet.Rotation;
         copy.TargetHealth = packet.Health;
@@ -715,6 +784,7 @@ namespace WarmSnowTogether.Networking.Entities
         copy.HasState = true;
         copy.LastStateTime = Time.unscaledTime;
         _clientCopies[packet.EnemyId] = copy;
+        _clientCopyIds[copy.InstanceId] = packet.EnemyId;
 
         DisableEnemyAi(enemyObject);
         // The copy is positioned by EnemySyncManager, never by the physics engine.
@@ -797,6 +867,10 @@ namespace WarmSnowTogether.Networking.Entities
         return;
       }
       _clientCopies.Remove(enemyId);
+      if (copy != null && copy.InstanceId != 0)
+      {
+        _clientCopyIds.Remove(copy.InstanceId);
+      }
       if (!destroyCopy || copy == null || copy.GameObject == null) return;
 
       // Keep the client room counter in sync: EnemyControl.OnDisable removes the object from
@@ -826,13 +900,25 @@ namespace WarmSnowTogether.Networking.Entities
       }
     }
 
+    // Called by NetworkManager when the session ends: clears host tracking maps (without
+    // destroying native host enemies) and destroys all client passive copies.
+    public void ResetSessionState()
+    {
+      _hostEnemies.Clear();
+      _hostIds.Clear();
+      _nextEnemyId = 1;
+      _nextSyncTime = 0f;
+      ClearAllClientCopies();
+    }
+
     // Called by NetworkManager when the session ends: destroys every passive copy without destroying
     // anything that belongs to the local simulation.
     public void ClearAllClientCopies()
     {
       try
       {
-        if (_clientCopies.Count == 0 && _blockedSpawnDummies.Count == 0) return;
+        _clientCopyCapWarned = false;
+        if (_clientCopies.Count == 0 && _clientCopyIds.Count == 0 && _blockedSpawnDummies.Count == 0) return;
         _removeBuffer.Clear();
         foreach (KeyValuePair<int, ClientCopy> entry in _clientCopies)
         {
@@ -843,6 +929,7 @@ namespace WarmSnowTogether.Networking.Entities
           RemoveClientCopy(_removeBuffer[i], true);
         }
         _removeBuffer.Clear();
+        _clientCopyIds.Clear();
         DestroyBlockedSpawnDummies();
         Logger.LogInfo("[WST] EnemySync: all client copies cleared on session end.");
       }
@@ -903,11 +990,14 @@ namespace WarmSnowTogether.Networking.Entities
       {
         if (_blockedSpawnDummies.Count >= MaxBlockedSpawnDummies)
         {
-          for (int i = 0; i < _blockedSpawnDummies.Count; i++)
+          for (int i = _blockedSpawnDummies.Count - 1; i >= 0; i--)
           {
-            if (_blockedSpawnDummies[i] != null) return _blockedSpawnDummies[i];
+            if (_blockedSpawnDummies[i] == null) _blockedSpawnDummies.RemoveAt(i);
           }
-          _blockedSpawnDummies.Clear();
+          if (_blockedSpawnDummies.Count >= MaxBlockedSpawnDummies)
+          {
+            return _blockedSpawnDummies[0];
+          }
         }
 
         GameObject dummy = new GameObject("WST_BlockedSpawn");
@@ -1132,14 +1222,10 @@ namespace WarmSnowTogether.Networking.Entities
     internal int ResolveNetId(GameObject enemyObject)
     {
       if (enemyObject == null) return -1;
-      // Host side: id assignment table. Client side: copy table keyed by id (reverse scan is bounded).
       int instanceId = enemyObject.GetInstanceID();
       int enemyId;
       if (_hostIds.TryGetValue(instanceId, out enemyId)) return enemyId;
-      foreach (KeyValuePair<int, ClientCopy> entry in _clientCopies)
-      {
-        if (entry.Value != null && entry.Value.GameObject == enemyObject) return entry.Key;
-      }
+      if (_clientCopyIds.TryGetValue(instanceId, out enemyId)) return enemyId;
       return -1;
     }
 
@@ -1153,6 +1239,7 @@ namespace WarmSnowTogether.Networking.Entities
         _hostEnemies.Clear();
         _hostIds.Clear();
         _clientCopies.Clear();
+        _clientCopyIds.Clear();
         _removeBuffer.Clear();
         _clientCopyCapWarned = false;
         _blockedSpawnDummies.Clear();

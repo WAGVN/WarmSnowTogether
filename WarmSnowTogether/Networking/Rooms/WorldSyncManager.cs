@@ -35,6 +35,7 @@ using UnityEngine;
 using UnityEngine.SceneManagement;
 using WarmSnowTogether.Networking;
 using WarmSnowTogether.Networking.Packets;
+using WarmSnowTogether.Networking.Steam;
 using WarmSnowTogether.Systems.Logging;
 using Logger = WarmSnowTogether.Systems.Logging.Logger;
 
@@ -69,12 +70,15 @@ namespace WarmSnowTogether.Networking.Sync
     // ---- host state ----
     private bool _wasHost;
     private int _hostSceneIndex = -1;
+    private bool _pendingHostAnchorBroadcast;
+    private float _pendingHostAnchorDeadline;
 
     // ---- client state ----
     private bool _wasClient;
     private int _desiredSceneIndex = -1;
     private string _desiredSceneName = string.Empty;
     private Vector2 _hostPosition = Vector2.zero;
+    private bool _lastAppliedAnchorWasZero;
     private bool _loading;
     private int _loadGeneration;
     private int _loadAttempts;
@@ -139,13 +143,24 @@ namespace WarmSnowTogether.Networking.Sync
 
     private void Awake()
     {
-      DontDestroyOnLoad(gameObject);
-      SceneManager.sceneLoaded += OnSceneLoaded;
+      if (_instance == null)
+      {
+        _instance = this;
+        DontDestroyOnLoad(gameObject);
+        SceneManager.sceneLoaded += OnSceneLoaded;
+      }
+      else if (_instance != this)
+      {
+        Destroy(gameObject);
+      }
     }
 
     private void OnDestroy()
     {
-      SceneManager.sceneLoaded -= OnSceneLoaded;
+      if (_instance == this)
+      {
+        SceneManager.sceneLoaded -= OnSceneLoaded;
+      }
     }
 
     private void Start()
@@ -219,11 +234,26 @@ namespace WarmSnowTogether.Networking.Sync
         _hostSceneIndex = active;
         return;
       }
+
+      if (_pendingHostAnchorBroadcast)
+      {
+        if (active <= 0 || Time.unscaledTime > _pendingHostAnchorDeadline)
+        {
+          _pendingHostAnchorBroadcast = false;
+        }
+        else if (PlayerAnimControl.instance != null)
+        {
+          _pendingHostAnchorBroadcast = false;
+          BroadcastHostSceneSync("follow-up anchor");
+        }
+      }
+
       if (active == _hostSceneIndex)
       {
         return;
       }
       _hostSceneIndex = active;
+      _pendingHostAnchorBroadcast = false;
 
       // Index 0 is the boot/main-menu scene: never drag clients into it.
       if (active <= 0)
@@ -232,10 +262,20 @@ namespace WarmSnowTogether.Networking.Sync
         return;
       }
 
+      BroadcastHostSceneSync("scene changed");
+      if (PlayerAnimControl.instance == null)
+      {
+        _pendingHostAnchorBroadcast = true;
+        _pendingHostAnchorDeadline = Time.unscaledTime + 3f;
+      }
+    }
+
+    private void BroadcastHostSceneSync(string reason)
+    {
       NetworkManager nm = NetworkManager.Instance;
       if (nm == null || nm.Host == null)
       {
-        Logger.LogInfo($"[WST] Host scene changed to idx={active} but no host session is active; broadcast skipped.");
+        Logger.LogInfo($"[WST] Host {reason} (idx={_hostSceneIndex}) but no host session is active; broadcast skipped.");
         return;
       }
 
@@ -243,11 +283,11 @@ namespace WarmSnowTogether.Networking.Sync
       try
       {
         nm.Host.Broadcast(packet, 0UL, true);
-        Logger.LogInfo($"[WST] Host scene changed -> idx={packet.SceneIndex} name='{packet.SceneName}'; SceneSync broadcast to clients.");
+        Logger.LogInfo($"[WST] Host {reason} -> idx={packet.SceneIndex} name='{packet.SceneName}' pos={packet.HostPosition}; SceneSync broadcast to clients.");
       }
       catch (Exception ex)
       {
-        Logger.LogError($"[WST] Failed to broadcast SceneSync: {ex.GetType().Name}: {ex.Message}");
+        Logger.LogError($"[WST] Failed to broadcast SceneSync ({reason}): {ex.GetType().Name}: {ex.Message}");
       }
     }
 
@@ -326,9 +366,15 @@ namespace WarmSnowTogether.Networking.Sync
         return;
       }
 
+      if (!IsFinite(packet.HostPosition.x) || !IsFinite(packet.HostPosition.y) || !IsFinite(packet.HostRotation))
+      {
+        Logger.LogWarning($"[WST] ApplySceneSync with non-finite host transform for idx={packet.SceneIndex}; ignored.");
+        return;
+      }
+
       bool indexChanged = _desiredSceneIndex != packet.SceneIndex;
 
-      // Always refresh the anchor: a duplicate broadcast can carry a newer host position.
+      // Always refresh the anchor: a duplicate/follow-up broadcast can carry a newer host position.
       _hostPosition = packet.HostPosition;
       _desiredSceneName = packet.SceneName ?? string.Empty;
 
@@ -351,7 +397,19 @@ namespace WarmSnowTogether.Networking.Sync
       int active = SceneManager.GetActiveScene().buildIndex;
       if (packet.SceneIndex == active && _lastFinishedIndex == packet.SceneIndex)
       {
-        Logger.LogInfo($"[WST] Duplicate SceneSync for idx={packet.SceneIndex} ignored: client already synced.");
+        if (_hostPosition.sqrMagnitude >= 0.0001f && (_hasPendingTeleport || _lastAppliedAnchorWasZero))
+        {
+          _pendingTeleportTarget = ComputeClientTeleportTarget(_hostPosition);
+          _hasPendingTeleport = true;
+          _teleportRetryFrames = MaxTeleportRetryFrames;
+          _lastAppliedAnchorWasZero = false;
+          TryApplyPendingTeleport();
+          Logger.LogInfo($"[WST] Updated pending teleport target from follow-up SceneSync -> {_pendingTeleportTarget}.");
+        }
+        else
+        {
+          Logger.LogInfo($"[WST] Duplicate SceneSync for idx={packet.SceneIndex} ignored: client already synced.");
+        }
         return;
       }
 
@@ -372,6 +430,11 @@ namespace WarmSnowTogether.Networking.Sync
 
       Logger.LogInfo($"[WST] Client scene sync: host is in idx={packet.SceneIndex} name='{_desiredSceneName}' pos={packet.HostPosition}; loading scene...");
       StartCoroutine(LoadSceneRoutine(packet.SceneIndex));
+    }
+
+    private static bool IsFinite(float value)
+    {
+      return !float.IsNaN(value) && !float.IsInfinity(value);
     }
 
     private static bool IsSceneLoadable(int sceneIndex)
@@ -415,13 +478,13 @@ namespace WarmSnowTogether.Networking.Sync
         _correctiveLoads = 0;
         return;
       }
-      if (Time.time < _nextSelfHealTime || _correctiveLoads >= MaxCorrectiveSceneLoads)
+      if (Time.unscaledTime < _nextSelfHealTime || _correctiveLoads >= MaxCorrectiveSceneLoads)
       {
         return;
       }
 
       _correctiveLoads++;
-      _nextSelfHealTime = Time.time + SelfHealCooldown;
+      _nextSelfHealTime = Time.unscaledTime + SelfHealCooldown;
       Logger.LogWarning($"[WST] Client scene drift: active idx={active} but host idx={_desiredSceneIndex}; reloading host scene (attempt {_correctiveLoads}/{MaxCorrectiveSceneLoads}).");
       StartCoroutine(LoadSceneRoutine(_desiredSceneIndex));
     }
@@ -524,26 +587,15 @@ namespace WarmSnowTogether.Networking.Sync
 
       int active = SceneManager.GetActiveScene().buildIndex;
       _lastFinishedIndex = active;
-      _nextSelfHealTime = Time.time + SelfHealCooldown;
+      _nextSelfHealTime = Time.unscaledTime + SelfHealCooldown;
 
       if (active != _desiredSceneIndex)
       {
         Logger.LogWarning($"[WST] FinishSceneSync while active idx={active} != desired idx={_desiredSceneIndex}; Update() will retry.");
       }
 
-      // Spread co-op players sideways instead of stacking every client on host + 1.2.
-      int remoteCount = 0;
-      try
-      {
-        PlayerManager players = PlayerManager.Instance;
-        if (players != null) remoteCount = players.RemotePlayerCount;
-      }
-      catch (Exception)
-      {
-        remoteCount = 0;
-      }
-      _pendingTeleportTarget = _hostPosition + new Vector2(
-          HostTeleportOffsetX + ExtraPlayerOffsetX * remoteCount, 0f);
+      _lastAppliedAnchorWasZero = _hostPosition.sqrMagnitude < 0.0001f;
+      _pendingTeleportTarget = ComputeClientTeleportTarget(_hostPosition);
       _hasPendingTeleport = true;
       _teleportRetryFrames = MaxTeleportRetryFrames;
       TryApplyPendingTeleport();
@@ -553,6 +605,31 @@ namespace WarmSnowTogether.Networking.Sync
       }
 
       SendSnapshotRequest();
+    }
+
+    // Spread co-op clients deterministically using their SteamId so multiple clients do not stack
+    // on the same coordinate even right after OnSceneLoaded cleared RemotePlayerCount.
+    private static Vector2 ComputeClientTeleportTarget(Vector2 hostPosition)
+    {
+      int slot = 0;
+      try
+      {
+        ulong localId = SteamP2PManager.Instance != null ? SteamP2PManager.Instance.LocalSteamID : 0UL;
+        if (localId != 0UL)
+        {
+          slot = (int)(localId % 4UL);
+        }
+        else
+        {
+          PlayerManager players = PlayerManager.Instance;
+          if (players != null) slot = players.RemotePlayerCount;
+        }
+      }
+      catch (Exception)
+      {
+        slot = 0;
+      }
+      return hostPosition + new Vector2(HostTeleportOffsetX + ExtraPlayerOffsetX * slot, 0f);
     }
 
     private void TryApplyPendingTeleport()
@@ -682,6 +759,9 @@ namespace WarmSnowTogether.Networking.Sync
       _desiredSceneIndex = -1;
       _desiredSceneName = string.Empty;
       _hostPosition = Vector2.zero;
+      _lastAppliedAnchorWasZero = false;
+      _pendingHostAnchorBroadcast = false;
+      _pendingHostAnchorDeadline = 0f;
       _loading = false;
       _loadAttempts = 0;
       _lastFinishedIndex = -1;

@@ -32,7 +32,7 @@ namespace WarmSnowTogether.Networking.Serialization
 
       try
       {
-        using (var ms = new MemoryStream())
+        using (var ms = new MemoryStream(64))
         using (var writer = new BinaryWriter(ms))
         {
           writer.Write((byte)packet.Type);

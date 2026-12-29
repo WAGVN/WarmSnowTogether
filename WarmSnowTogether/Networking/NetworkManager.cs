@@ -160,15 +160,39 @@ namespace WarmSnowTogether.Networking
       Client.HandleHostDisconnected();
       Shutdown();
       TryLeaveLobbyAfterDisconnect();
+      try
+      {
+        SteamLobbyManager lobby = SteamLobbyManager.Instance;
+        if (lobby != null) lobby.SetStatus("HOST DISCONNECTED");
+      }
+      catch (Exception)
+      {
+      }
     }
 
     // Called by ClientController when the P2P session to the host failed / the handshake timed out.
     public void NotifyClientLostHost()
     {
+      NotifyClientLostHost(null);
+    }
+
+    public void NotifyClientLostHost(string statusReason)
+    {
       if (!IsClient) return;
       Debug.LogWarning("[WST] Client lost the host link; cleaning up.");
       Shutdown();
       TryLeaveLobbyAfterDisconnect();
+      if (!string.IsNullOrEmpty(statusReason))
+      {
+        try
+        {
+          SteamLobbyManager lobby = SteamLobbyManager.Instance;
+          if (lobby != null) lobby.SetStatus(statusReason);
+        }
+        catch (Exception)
+        {
+        }
+      }
     }
 
     private void TryLeaveLobbyAfterDisconnect()
@@ -178,7 +202,7 @@ namespace WarmSnowTogether.Networking
         // The Steam lobby is owned by the host, so it is gone/invalid now. Leave it so that the
         // next "联机模式" click creates/joins a fresh lobby instead of opening an invite dialog.
         SteamLobbyManager lobby = SteamLobbyManager.Instance;
-        if (lobby != null) lobby.LeaveLobby();
+        if (lobby != null) lobby.LeaveLobby(false);
       }
       catch (Exception ex)
       {
@@ -201,7 +225,7 @@ namespace WarmSnowTogether.Networking
       try
       {
         EnemySyncManager manager = EnemySyncManager.Instance;
-        if (manager != null) manager.ClearAllClientCopies();
+        if (manager != null) manager.ResetSessionState();
       }
       catch (Exception ex)
       {
@@ -230,6 +254,16 @@ namespace WarmSnowTogether.Networking
 
       try
       {
+        LoadingSyncManager loading = LoadingSyncManager.Instance;
+        if (loading != null) loading.Reset();
+      }
+      catch (Exception ex)
+      {
+        Debug.LogWarning("[WST] Cleanup (loading sync) failed: " + ex.Message);
+      }
+
+      try
+      {
         SteamLobbyManager lobby = SteamLobbyManager.Instance;
         if (lobby != null) lobby.SetStatus("SESSION ENDED (" + reason + ")");
       }
@@ -245,7 +279,6 @@ namespace WarmSnowTogether.Networking
         INetworkPacket packet = PacketSerializer.Deserialize(data);
         if (packet == null)
         {
-          Debug.LogWarning($"[NetworkManager] Failed to deserialize packet from {senderId}");
           return;
         }
         ProcessPacket(senderId, packet);
@@ -254,6 +287,16 @@ namespace WarmSnowTogether.Networking
       {
         Debug.LogError($"[NetworkManager] Error handling packet type from {senderId}: {e.GetType().Name}: {e.Message}");
       }
+    }
+
+    private bool IsAuthenticatedHostPacketSender(ulong senderId)
+    {
+      return IsHost && Host != null && Host.IsConnectedClient(senderId);
+    }
+
+    private bool IsAuthenticatedClientPacketSender(ulong senderId)
+    {
+      return IsClient && Client != null && Client.IsConnected && senderId == Client.HostId;
     }
 
     private void ProcessPacket(ulong senderId, INetworkPacket packet)
@@ -282,14 +325,14 @@ namespace WarmSnowTogether.Networking
           }
           break;
         case PacketType.Disconnect:
-          if (IsHost) Host?.HandleClientDisconnect(senderId);
+          if (IsAuthenticatedHostPacketSender(senderId)) Host.HandleClientDisconnect(senderId);
           else if (IsClient) HandleHostDisconnect(senderId);
           break;
 
         // ------------------------------------------------------------------ player avatars (req 2)
         case PacketType.PlayerPosition:
           var posPacket = (PlayerPositionPacket)packet;
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             // Local id is filtered inside PlayerManager (never spawn an avatar for ourselves).
             PlayerManager.Instance.HandlePlayerPosition(posPacket);
@@ -301,26 +344,27 @@ namespace WarmSnowTogether.Networking
           break;
         case PacketType.PlayerJoin:
           var joinPacket = (PlayerJoinPacket)packet;
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             PlayerManager.Instance.SpawnRemotePlayer(joinPacket.PlayerId, joinPacket.Position, joinPacket.Rotation);
           }
           break;
         case PacketType.PlayerLeave:
           var leavePacket = (PlayerLeavePacket)packet;
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             PlayerManager.Instance.RemoveRemotePlayer(leavePacket.PlayerId);
           }
-          else if (IsHost)
+          else if (IsAuthenticatedHostPacketSender(senderId))
           {
-            Host?.HandleClientDisconnect(leavePacket.PlayerId);
+            // Always disconnect the authenticated transport sender, never an arbitrary id in the payload.
+            Host.HandleClientDisconnect(senderId);
           }
           break;
 
         // ------------------------------------------------------------------ scene sync (req 1)
         case PacketType.SceneSync:
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             var sceneSync = (SceneSyncPacket)packet;
             WorldSyncManager.Instance?.ApplySceneSync(sceneSync);
@@ -329,7 +373,7 @@ namespace WarmSnowTogether.Networking
 
         // ------------------------------------------------------------------ enemy authority (req 3+4)
         case PacketType.SnapshotRequest:
-          if (IsHost)
+          if (IsAuthenticatedHostPacketSender(senderId))
           {
             EnemySyncManager.Instance?.HandleSnapshotRequest(senderId);
             // [WST Loot Sync v1] 同一个 SnapshotRequest 也用来补发房主当前的掉落物快照。
@@ -337,25 +381,25 @@ namespace WarmSnowTogether.Networking
           }
           break;
         case PacketType.DamageRequest:
-          if (IsHost)
+          if (IsAuthenticatedHostPacketSender(senderId))
           {
             EnemySyncManager.Instance?.HandleDamageRequest((DamageRequestPacket)packet);
           }
           break;
         case PacketType.EnemySpawn:
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             EnemySyncManager.Instance?.HandleEnemySpawn((EnemySpawnPacket)packet);
           }
           break;
         case PacketType.EnemyState:
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             EnemySyncManager.Instance?.HandleEnemyState((EnemyStatePacket)packet);
           }
           break;
         case PacketType.EnemyDeath:
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             EnemySyncManager.Instance?.HandleEnemyDeath((EnemyDeathPacket)packet);
           }
@@ -363,20 +407,20 @@ namespace WarmSnowTogether.Networking
 
         // ------------------------------------------------------------------ loot sync (v1.2)
         case PacketType.LootSpawn:
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             LootSyncManager.Instance?.HandleLootSpawn((LootSpawnPacket)packet);
           }
           break;
         case PacketType.LootConsumed:
           // Client: remove the local mirror. Host: a client picked it up -> destroy host original
-          // and broadcast the removal to the other clients (role check happens inside the handler).
-          LootSyncManager.Instance?.HandleLootConsumed((LootConsumedPacket)packet);
+          // and broadcast the removal to the other clients (sender/role check happens inside handler).
+          LootSyncManager.Instance?.HandleLootConsumed(senderId, (LootConsumedPacket)packet);
           break;
 
         // ------------------------------------------------------------------ legacy packets (kept for compat)
         case PacketType.WorldState:
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             WorldSyncManager.Instance?.ApplyWorldState((WorldStatePacket)packet);
           }
@@ -385,7 +429,7 @@ namespace WarmSnowTogether.Networking
           // Deprecated in v1: player HP is not mirrored (the old handler corrupted local HP).
           break;
         case PacketType.LoadingState:
-          if (IsClient)
+          if (IsAuthenticatedClientPacketSender(senderId))
           {
             LoadingSyncManager.Instance?.ApplyLoadingState(((LoadingStatePacket)packet).IsLoading);
           }

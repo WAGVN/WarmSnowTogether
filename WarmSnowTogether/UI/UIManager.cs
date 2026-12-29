@@ -1,33 +1,47 @@
 using System;
-using System.Reflection;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
+using WarmSnowTogether.Networking;
+using WarmSnowTogether.Networking.Steam;
+using Logger = WarmSnowTogether.Systems.Logging.Logger;
+
 namespace WarmSnowTogether.UI
 {
   public static class UIManager
   {
+    private const float SceneCheckInterval = 0.4f;
+    private const int MaxSceneCheckRetries = 5;
+    private const float ButtonRefreshInterval = 0.5f;
+
     private static GameObject _uiRoot;
     private static GameObject _panelObj;
+    private static Button _onlineBtn;
+    private static Text _onlineBtnText;
+    private static Button _leaveBtn;
     private static float _sceneCheckTimer;
+    private static int _sceneCheckRetries;
     private static bool _needCheckScene;
-    private static Type _stageControlType;
-    private static FieldInfo _mapIdField;
-    private static bool _hasLoadedStageType;
+    private static float _nextButtonRefreshTime;
     private static Font _defaultFont;
+
     public static void Initialise()
     {
-      WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] UIManager init£¬¶ÁÈ¡StageControl.MapID");
-      _sceneCheckTimer = 0;
+      Logger.LogInfo("[UI] UIManager initï¼Œè¯»å– StageControl.instance.MapID");
+      _sceneCheckTimer = 0f;
+      _sceneCheckRetries = 0;
       _needCheckScene = false;
-      _hasLoadedStageType = false;
+      _nextButtonRefreshTime = 0f;
       _defaultFont = Resources.GetBuiltinResource<Font>("Arial.ttf");
     }
+
     public static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
       _needCheckScene = true;
       _sceneCheckTimer = 0f;
+      _sceneCheckRetries = 0;
     }
+
     public static void Update()
     {
       try
@@ -35,145 +49,200 @@ namespace WarmSnowTogether.UI
         if (_needCheckScene)
         {
           _sceneCheckTimer += Time.unscaledDeltaTime;
-          if (_sceneCheckTimer >= 0.4f)
+          if (_sceneCheckTimer >= SceneCheckInterval)
           {
-            _needCheckScene = false;
+            _sceneCheckTimer = 0f;
             CheckSceneOnce();
           }
+        }
+
+        if (_uiRoot != null && Time.unscaledTime >= _nextButtonRefreshTime)
+        {
+          _nextButtonRefreshTime = Time.unscaledTime + ButtonRefreshInterval;
+          RefreshButtonStates();
         }
       }
       catch (Exception e)
       {
-        WarmSnowTogether.Systems.Logging.Logger.LogError($"[UI] UpdateÒì³££º{e.Message}");
+        Logger.LogError($"[UI] Updateå¼‚å¸¸ï¼š{e.Message}");
       }
     }
+
     private static void CheckSceneOnce()
     {
-      if (!_hasLoadedStageType)
-      {
-        Assembly asm = null;
-        foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
-        {
-          if (a.GetName().Name == "Assembly-CSharp")
-          {
-            asm = a;
-            break;
-          }
-        }
-        if (asm == null)
-        {
-          WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] ÕÒ²»µ½Assembly-CSharp");
-          return;
-        }
-        _stageControlType = asm.GetType("StageControl");
-        if (_stageControlType == null)
-        {
-          WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] Assembly-CSharpÕÒ²»µ½StageControl");
-          return;
-        }
-        _mapIdField = _stageControlType.GetField("MapID",
-            BindingFlags.Public | BindingFlags.Instance);
-        if (_mapIdField == null)
-        {
-          WarmSnowTogether.Systems.Logging.Logger.LogError("[UI] 7Ã4 StageControlÕÒ²»µ½MapID×Ö¶Î£¡");
-          return;
-        }
-        _hasLoadedStageType = true;
-        WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] 7¼3 StageControl.MapID »º´æ³É¹¦");
-      }
-      var stageCtrl = UnityEngine.Object.FindObjectOfType(_stageControlType);
+      StageControl stageCtrl = StageControl.instance;
       if (stageCtrl == null)
       {
-        WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] µ±Ç°³¡¾°ÎŞStageControlÊµÀı£¬Ïú»ÙÁª»úUI");
+        _sceneCheckRetries++;
+        if (_sceneCheckRetries < MaxSceneCheckRetries)
+        {
+          return;
+        }
+        _needCheckScene = false;
+        Logger.LogInfo("[UI] å½“å‰åœºæ™¯æ— StageControlå®ä¾‹ï¼Œé”€æ¯è”æœºUI");
         DestroyUI();
         return;
       }
-      int mapId = (int)_mapIdField.GetValue(stageCtrl);
-      WarmSnowTogether.Systems.Logging.Logger.LogInfo($"[UI] MapID = {mapId}");
+
+      _needCheckScene = false;
+      int mapId = stageCtrl.MapID;
+      Logger.LogInfo($"[UI] MapID = {mapId}");
       if (mapId == 5)
       {
-        WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] 7¼3 Ê¶±ğ·ğÌÃ(ìôÌÃ)£¬´´½¨Áª»úUI");
-        CreateUITest();
+        Logger.LogInfo("[UI] è¯†åˆ«ä½›å ‚(ç¥ å ‚)ï¼Œåˆ›å»ºè”æœºUI");
+        CreateUI();
       }
       else
       {
         DestroyUI();
       }
     }
-    private static void CreateUITest()
+
+    private static Font ResolveFont()
+    {
+      try
+      {
+        Text existing = UnityEngine.Object.FindObjectOfType<Text>();
+        if (existing != null && existing.font != null)
+        {
+          return existing.font;
+        }
+      }
+      catch (Exception)
+      {
+      }
+      if (_defaultFont == null)
+      {
+        _defaultFont = Resources.GetBuiltinResource<Font>("Arial.ttf");
+      }
+      return _defaultFont;
+    }
+
+    private static void CreateUI()
     {
       if (_uiRoot != null) return;
+
+      Font uiFont = ResolveFont();
+
       _uiRoot = new GameObject("WST_UI_Canvas");
       Canvas canvas = _uiRoot.AddComponent<Canvas>();
       canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+      canvas.sortingOrder = 1000;
       CanvasScaler scaler = _uiRoot.AddComponent<CanvasScaler>();
       scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
       scaler.referenceResolution = new Vector2(1920, 1080);
       _uiRoot.AddComponent<GraphicRaycaster>();
+
       _panelObj = new GameObject("WST_Panel");
       _panelObj.transform.SetParent(_uiRoot.transform, false);
       Image panelImg = _panelObj.AddComponent<Image>();
       panelImg.color = new Color(0, 0, 0, 0.6f);
       panelImg.raycastTarget = false;
       RectTransform panelRt = _panelObj.GetComponent<RectTransform>();
-      panelRt.sizeDelta = new Vector2(320, 160);
-      panelRt.anchoredPosition = new Vector2(-720, -320);
-      GameObject btnOnline = CreateButton("Áª»úÄ£Ê½", new Vector2(240, 42), new Vector2(0, 40));
-      btnOnline.transform.SetParent(_panelObj.transform, false);
-      Button onlineBtn = btnOnline.GetComponent<Button>();
-      onlineBtn.onClick.RemoveAllListeners();
-      onlineBtn.onClick.AddListener(() =>
+      panelRt.anchorMin = Vector2.zero;
+      panelRt.anchorMax = Vector2.zero;
+      panelRt.pivot = Vector2.zero;
+      panelRt.sizeDelta = new Vector2(300, 140);
+      panelRt.anchoredPosition = new Vector2(24f, 24f);
+
+      GameObject btnOnlineGo = CreateButton("è”æœºæ¨¡å¼", new Vector2(240, 44), new Vector2(0, 28), uiFont, out _onlineBtnText);
+      btnOnlineGo.transform.SetParent(_panelObj.transform, false);
+      _onlineBtn = btnOnlineGo.GetComponent<Button>();
+      _onlineBtn.onClick.RemoveAllListeners();
+      _onlineBtn.onClick.AddListener(() =>
       {
-        WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] µã»÷£ºÁª»úÄ£Ê½");
+        Logger.LogInfo("[UI] ç‚¹å‡»ï¼šè”æœºæ¨¡å¼");
         try
         {
-          var lobbyMgr = WarmSnowTogether.Networking.Steam.SteamLobbyManager.Instance;
+          var lobbyMgr = SteamLobbyManager.Instance;
           if (lobbyMgr == null)
           {
-            WarmSnowTogether.Systems.Logging.Logger.LogError("[UI] SteamLobbyManagerÊµÀıÎª¿Õ");
+            Logger.LogError("[UI] SteamLobbyManagerå®ä¾‹ä¸ºç©º");
             return;
           }
           if (!lobbyMgr.IsInLobby)
           {
-            WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] Î´ÔÚ´óÌü£¬×Ô¶¯´´½¨Ö÷»ú´óÌü");
+            Logger.LogInfo("[UI] æœªåœ¨å¤§å…ï¼Œè‡ªåŠ¨åˆ›å»ºä¸»æœºå¤§å…");
             lobbyMgr.CreateLobby(4);
           }
           else
           {
-            WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] ÒÑ´æÔÚ´óÌü£¬Ö±½Ó´ò¿ªSteamÑûÇëµ¯´°");
+            Logger.LogInfo("[UI] å·²å­˜åœ¨å¤§å…ï¼Œç›´æ¥æ‰“å¼€Steamé‚€è¯·å¼¹çª—");
             lobbyMgr.OpenInviteDialog();
           }
+          RefreshButtonStates();
         }
         catch (Exception ex)
         {
-          WarmSnowTogether.Systems.Logging.Logger.LogError($"[UI] Áª»úÄ£Ê½Òì³£: {ex.Message}");
+          Logger.LogError($"[UI] è”æœºæ¨¡å¼å¼‚å¸¸: {ex.Message}");
         }
       });
-      GameObject btnLeave = CreateButton("ÍË³öÁª»ú", new Vector2(240, 42), new Vector2(0, -40));
-      btnLeave.transform.SetParent(_panelObj.transform, false);
-      Button leaveBtn = btnLeave.GetComponent<Button>();
-      leaveBtn.onClick.RemoveAllListeners();
-      leaveBtn.onClick.AddListener(() =>
+
+      GameObject btnLeaveGo = CreateButton("é€€å‡ºè”æœº", new Vector2(240, 44), new Vector2(0, -28), uiFont, out _);
+      btnLeaveGo.transform.SetParent(_panelObj.transform, false);
+      _leaveBtn = btnLeaveGo.GetComponent<Button>();
+      _leaveBtn.onClick.RemoveAllListeners();
+      _leaveBtn.onClick.AddListener(() =>
       {
-        WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] µã»÷£ºÍË³öÁª»ú");
+        Logger.LogInfo("[UI] ç‚¹å‡»ï¼šé€€å‡ºè”æœº");
         try
         {
-          var lobbyMgr = WarmSnowTogether.Networking.Steam.SteamLobbyManager.Instance;
+          var lobbyMgr = SteamLobbyManager.Instance;
           if (lobbyMgr == null)
           {
-            WarmSnowTogether.Systems.Logging.Logger.LogError("[UI] SteamLobbyManagerÊµÀıÎª¿Õ");
+            Logger.LogError("[UI] SteamLobbyManagerå®ä¾‹ä¸ºç©º");
             return;
           }
           lobbyMgr.LeaveLobby();
-          WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] ÒÑÖ´ĞĞÍË³ö´óÌü");
+          RefreshButtonStates();
+          Logger.LogInfo("[UI] å·²æ‰§è¡Œé€€å‡ºå¤§å…");
         }
         catch (Exception ex)
         {
-          WarmSnowTogether.Systems.Logging.Logger.LogError($"[UI] ÍË³öÁª»úÒì³£: {ex.Message}");
+          Logger.LogError($"[UI] é€€å‡ºè”æœºå¼‚å¸¸: {ex.Message}");
         }
       });
+
+      _nextButtonRefreshTime = 0f;
+      RefreshButtonStates();
     }
-    private static GameObject CreateButton(string txt, Vector2 size, Vector2 pos)
+
+    private static void RefreshButtonStates()
+    {
+      try
+      {
+        SteamLobbyManager lm = SteamLobbyManager.Instance;
+        NetworkManager nm = NetworkManager.Instance;
+        bool inLobby = lm != null && lm.IsInLobby;
+        bool isClient = nm != null && nm.IsClient;
+        bool isHost = nm != null && nm.IsHost;
+
+        if (_onlineBtnText != null)
+        {
+          if (inLobby)
+          {
+            _onlineBtnText.text = isClient ? "è”æœºä¸­" : "é‚€è¯·å¥½å‹";
+          }
+          else
+          {
+            _onlineBtnText.text = "è”æœºæ¨¡å¼";
+          }
+        }
+        if (_onlineBtn != null)
+        {
+          _onlineBtn.interactable = !(inLobby && isClient);
+        }
+        if (_leaveBtn != null)
+        {
+          _leaveBtn.interactable = inLobby || isHost || isClient;
+        }
+      }
+      catch (Exception)
+      {
+      }
+    }
+
+    private static GameObject CreateButton(string txt, Vector2 size, Vector2 pos, Font font, out Text labelText)
     {
       GameObject go = new GameObject($"Btn_{txt}");
       Image img = go.AddComponent<Image>();
@@ -187,20 +256,25 @@ namespace WarmSnowTogether.UI
       cb.normalColor = Color.gray;
       cb.highlightedColor = Color.white;
       cb.pressedColor = Color.yellow;
+      cb.disabledColor = new Color(0.35f, 0.35f, 0.35f, 0.7f);
       btn.colors = cb;
+
       GameObject textGo = new GameObject("Text");
       textGo.transform.SetParent(go.transform, false);
       Text text = textGo.AddComponent<Text>();
       text.text = txt;
       text.fontSize = 22;
       text.color = Color.black;
-      text.font = _defaultFont;
+      text.alignment = TextAnchor.MiddleCenter;
+      text.font = font;
       RectTransform textRt = textGo.GetComponent<RectTransform>();
       textRt.anchorMin = Vector2.zero;
       textRt.anchorMax = Vector2.one;
       textRt.sizeDelta = Vector2.zero;
+      labelText = text;
       return go;
     }
+
     public static void DestroyUI()
     {
       if (_uiRoot != null)
@@ -209,7 +283,10 @@ namespace WarmSnowTogether.UI
         _uiRoot = null;
       }
       _panelObj = null;
-      WarmSnowTogether.Systems.Logging.Logger.LogInfo("[UI] Áª»úUIÏú»ÙÍê³É");
+      _onlineBtn = null;
+      _onlineBtnText = null;
+      _leaveBtn = null;
+      Logger.LogInfo("[UI] è”æœºUIé”€æ¯å®Œæˆ");
     }
   }
 }

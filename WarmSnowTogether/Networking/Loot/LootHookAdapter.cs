@@ -82,7 +82,6 @@ namespace WarmSnowTogether.Networking.Loot
     private static bool _installed;
     private static readonly List<MethodInfo> _spawnMethods = new List<MethodInfo>();
     private static readonly Dictionary<MethodBase, int> _spawnMethodIndex = new Dictionary<MethodBase, int>();
-    private static readonly Stack<CapturedCall> _captureStack = new Stack<CapturedCall>();
     private static Action<GameObject, LootDescriptor> _onCreated;
     private static Action<GameObject> _onConsumed;
     private static bool _consumeHooksInstalled;
@@ -114,7 +113,7 @@ namespace WarmSnowTogether.Networking.Loot
         return false;
       }
 
-      int patched = 0;
+      List<MethodInfo> candidates = new List<MethodInfo>();
       for (int i = 0; i < SpawnHookTargets.Length; i++)
       {
         MethodHookSpec spec = SpawnHookTargets[i];
@@ -126,23 +125,34 @@ namespace WarmSnowTogether.Networking.Loot
           MethodInfo candidate = methods[m];
           if (candidate.Name != spec.MethodName) continue;
           if (!typeof(GameObject).IsAssignableFrom(candidate.ReturnType)) continue;
-          try
-          {
-            MethodInfo prefix = typeof(LootHookAdapter).GetMethod(
-                "CaptureSpawnArgs", BindingFlags.Static | BindingFlags.NonPublic);
-            MethodInfo postfix = typeof(LootHookAdapter).GetMethod(
-                "SpawnCreatedPostfix", BindingFlags.Static | BindingFlags.NonPublic);
-            _harmony.Patch(candidate,
-                prefix: new HarmonyMethod(prefix),
-                postfix: new HarmonyMethod(postfix));
-            _spawnMethodIndex[candidate] = _spawnMethods.Count;
-            _spawnMethods.Add(candidate);
-            patched++;
-          }
-          catch (Exception ex)
-          {
-            Logger.LogWarning("[WST][Loot] 挂钩子失败 " + spec.TargetType.Name + "." + candidate.Name + ": " + ex.Message);
-          }
+          candidates.Add(candidate);
+        }
+      }
+
+      // 保证两端 _spawnMethods / methodKey 序号完全确定且一致，不依赖 reflection 返回顺序。
+      candidates.Sort((a, b) => string.CompareOrdinal(GetCanonicalMethodSignature(a), GetCanonicalMethodSignature(b)));
+
+      MethodInfo prefix = typeof(LootHookAdapter).GetMethod(
+          "CaptureSpawnArgs", BindingFlags.Static | BindingFlags.NonPublic);
+      MethodInfo postfix = typeof(LootHookAdapter).GetMethod(
+          "SpawnCreatedPostfix", BindingFlags.Static | BindingFlags.NonPublic);
+
+      int patched = 0;
+      for (int i = 0; i < candidates.Count; i++)
+      {
+        MethodInfo candidate = candidates[i];
+        try
+        {
+          _harmony.Patch(candidate,
+              prefix: new HarmonyMethod(prefix),
+              postfix: new HarmonyMethod(postfix));
+          _spawnMethodIndex[candidate] = _spawnMethods.Count;
+          _spawnMethods.Add(candidate);
+          patched++;
+        }
+        catch (Exception ex)
+        {
+          Logger.LogWarning("[WST][Loot] 挂钩子失败 " + candidate.DeclaringType.Name + "." + candidate.Name + ": " + ex.Message);
         }
       }
 
@@ -152,33 +162,45 @@ namespace WarmSnowTogether.Networking.Loot
       return patched > 0;
     }
 
-    private static void CaptureSpawnArgs(MethodBase __originalMethod, object[] __args)
+    internal static string GetCanonicalMethodSignature(MethodInfo method)
     {
+      if (method == null) return string.Empty;
+      ParameterInfo[] ps = method.GetParameters();
+      string[] paramTypes = new string[ps.Length];
+      for (int i = 0; i < ps.Length; i++)
+      {
+        paramTypes[i] = ps[i].ParameterType.FullName ?? ps[i].ParameterType.Name;
+      }
+      string typeName = method.DeclaringType != null ? (method.DeclaringType.FullName ?? method.DeclaringType.Name) : "";
+      return typeName + "." + method.Name + "(" + string.Join(",", paramTypes) + ")";
+    }
+
+    private static void CaptureSpawnArgs(MethodBase __originalMethod, object[] __args, out object __state)
+    {
+      __state = null;
       try
       {
         if (__originalMethod == null) return;
-        if (_captureStack.Count > 32) _captureStack.Clear();   // 异常保护
+        NetworkManager network = NetworkManager.Instance;
+        if (network == null || !network.IsHost) return;
+        if (!LootSyncManager.IsInLootSourceContextInternal()) return;
         CapturedCall call = new CapturedCall();
         call.Method = __originalMethod;
         call.Args = __args;
-        _captureStack.Push(call);
+        __state = call;
       }
       catch (Exception)
       {
+        __state = null;
       }
     }
 
-    private static void SpawnCreatedPostfix(MethodBase __originalMethod, ref GameObject __result)
+    private static void SpawnCreatedPostfix(MethodBase __originalMethod, ref GameObject __result, object __state)
     {
       try
       {
-        if (_captureStack.Count == 0 || __result == null) return;
-        CapturedCall call = _captureStack.Pop();
-        if (call.Method != __originalMethod)
-        {
-          _captureStack.Clear();
-          return;
-        }
+        CapturedCall call = __state as CapturedCall;
+        if (call == null || __result == null) return;
         if (!IsKnownDropObject(__result)) return;
 
         LootDescriptor descriptor;
@@ -331,7 +353,8 @@ namespace WarmSnowTogether.Networking.Loot
       {
         int count = reader.ReadInt32();
         if (count < 0) return null;
-        List<MagicSwordEntry> entries = new List<MagicSwordEntry>(Mathf.Max(0, count));
+        if (count > 256) throw new InvalidDataException("MagicSwordEntry count out of range: " + count);
+        List<MagicSwordEntry> entries = new List<MagicSwordEntry>(count);
         for (int i = 0; i < count; i++)
         {
           MagicSwordEntry entry = new MagicSwordEntry();
@@ -491,11 +514,14 @@ namespace WarmSnowTogether.Networking.Loot
       Component component = FindDropComponent(mirror);
       if (component == null) return;
       int count = reader.ReadInt32();
+      if (count < 0 || count > 512) throw new InvalidDataException("field snapshot count out of range: " + count);
       for (int i = 0; i < count; i++)
       {
         string path = reader.ReadString();
         int length = reader.ReadInt32();
+        if (length < 0 || length > 16384) throw new InvalidDataException("field snapshot payload length out of range: " + length);
         byte[] payload = reader.ReadBytes(length);
+        if (payload.Length != length) throw new EndOfStreamException();
         try
         {
           ApplyOneField(component, path, payload);
@@ -508,25 +534,35 @@ namespace WarmSnowTogether.Networking.Loot
 
     private static void ApplyOneField(Component component, string path, byte[] payload)
     {
+      if (component == null || string.IsNullOrEmpty(path)) return;
       string[] parts = path.Split('.');
-      FieldInfo field = component.GetType().GetField(parts[0], BindingFlags.Instance | BindingFlags.Public);
-      if (field == null) return;
-      if (parts.Length == 1)
+      if (parts.Length == 0 || parts.Length > 4) return;
+      ApplyFieldRecursive(component, component.GetType(), parts, 0, payload);
+    }
+
+    private static bool ApplyFieldRecursive(object target, Type targetType, string[] parts, int index, byte[] payload)
+    {
+      FieldInfo field = targetType.GetField(parts[index], BindingFlags.Instance | BindingFlags.Public);
+      if (field == null) return false;
+      if (index == parts.Length - 1)
       {
         object value = DecodeValue(payload, field.FieldType);
-        if (value != null || !field.FieldType.IsValueType) field.SetValue(component, value);
-        return;
+        if (value != null || !field.FieldType.IsValueType)
+        {
+          field.SetValue(target, value);
+          return true;
+        }
+        return false;
       }
-      if (parts.Length == 2)
+
+      object nested = field.GetValue(target);
+      if (nested == null) return false;
+      if (!ApplyFieldRecursive(nested, field.FieldType, parts, index + 1, payload)) return false;
+      if (field.FieldType.IsValueType)
       {
-        object boxed = field.GetValue(component);
-        if (boxed == null) return;
-        FieldInfo sub = field.FieldType.GetField(parts[1], BindingFlags.Instance | BindingFlags.Public);
-        if (sub == null) return;
-        object value = DecodeValue(payload, sub.FieldType);
-        if (value != null || !sub.FieldType.IsValueType) sub.SetValue(boxed, value);
-        field.SetValue(component, boxed);
+        field.SetValue(target, nested);
       }
+      return true;
     }
 
     private static object DecodeValue(byte[] payload, Type targetType)
@@ -650,7 +686,7 @@ namespace WarmSnowTogether.Networking.Loot
         {
           typeof(SoulControl), typeof(SoulRealControl), typeof(PotionDropControl),
           typeof(SkillDropControl), typeof(MagicSwordDropControl),
-          typeof(StoryChipDropControl), typeof(BuddhaDrop),
+          typeof(StoryChipDropControl), typeof(BuddhaDrop), typeof(BreakForStoryDrop),
         };
         int patched = 0;
         for (int i = 0; i < dropTypes.Length; i++)

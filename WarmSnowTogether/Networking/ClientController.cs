@@ -22,14 +22,13 @@ namespace WarmSnowTogether.Networking
   //     removes remote avatars / enemy copies and resets scene sync state).
   public class ClientController : IClient
   {
-    private const float PositionSendInterval = 0.25f;
     private const float ConnectRetryInterval = 1f;
     private const float ConnectTimeoutSeconds = 20f;
 
     private ulong _hostId;
     private SteamP2PManager _p2p;
     public bool IsConnected { get; private set; }
-    private float _nextPositionSendTime;
+    private readonly PositionSyncThrottle _positionThrottle = new PositionSyncThrottle();
     private float _connectRetryTime;
     private float _connectStartTime;
     private bool _connectTimeoutLogged;
@@ -64,11 +63,13 @@ namespace WarmSnowTogether.Networking
       _connectRetryTime = 0f;
       _connectStartTime = Time.realtimeSinceStartup;
       _connectTimeoutLogged = false;
+      _positionThrottle.Reset();
       if (hostId == 0UL)
       {
         Debug.LogWarning("[Client] Connect called with hostId 0; ignored.");
         return;
       }
+      _p2p?.CancelPendingSessionClose(hostId);
       Debug.Log($"[Client] Connect called to {hostId}, sending connection request...");
     }
 
@@ -84,21 +85,11 @@ namespace WarmSnowTogether.Networking
             _connectTimeoutLogged = true;
             Logger.LogWarning("[Client] Connection to host " + _hostId + " timed out after "
               + ConnectTimeoutSeconds + "s.");
-            try
-            {
-              if (SteamLobbyManager.Instance != null)
-              {
-                SteamLobbyManager.Instance.SetStatus("CONNECT TIMEOUT: host did not answer (host left?)");
-              }
-            }
-            catch (System.Exception)
-            {
-            }
           }
           _connectPending = false;
           IsConnected = false;
           NetworkManager network = NetworkManager.Instance;
-          if (network != null) network.NotifyClientLostHost();
+          if (network != null) network.NotifyClientLostHost("CONNECT TIMEOUT: host did not answer (host left?)");
           return;
         }
 
@@ -117,9 +108,7 @@ namespace WarmSnowTogether.Networking
       }
 
       if (!IsConnected) return;
-      if (Time.realtimeSinceStartup < _nextPositionSendTime) return;
 
-      _nextPositionSendTime = Time.realtimeSinceStartup + PositionSendInterval;
       ulong localId;
       try
       {
@@ -134,7 +123,7 @@ namespace WarmSnowTogether.Networking
       }
 
       if (localId == 0) return;
-      var packet = PlayerManager.Instance.CreateLocalPositionPacket(localId);
+      var packet = _positionThrottle.TryCreateDuePacket(localId, Time.realtimeSinceStartup);
       if (packet == null) return;
       SendPacket(_hostId, packet, reliable: false);
       Logger.LogDebug($"[Client] Sent position packet: ({packet.Position.x:0.00}, {packet.Position.y:0.00})");
@@ -146,14 +135,18 @@ namespace WarmSnowTogether.Networking
       if (senderId != _hostId) return;
       if (packet.ProtocolVersion != NetworkManager.ProtocolVersion)
       {
-        Logger.LogWarning($"[Client] Protocol mismatch. Host={packet.ProtocolVersion} Local={NetworkManager.ProtocolVersion}");
+        string reason = $"PROTOCOL MISMATCH: host {packet.ProtocolVersion} != local {NetworkManager.ProtocolVersion}";
+        Logger.LogWarning($"[Client] {reason}");
         _connectPending = false;
-        Disconnect();
+        IsConnected = false;
+        NetworkManager network = NetworkManager.Instance;
+        if (network != null) network.NotifyClientLostHost(reason);
+        else Disconnect();
         return;
       }
       IsConnected = true;
       _connectPending = false;
-      _nextPositionSendTime = 0;
+      _positionThrottle.Reset();
       Logger.LogInfo($"[Client] Connection accepted by host {senderId}.");
     }
 
@@ -163,18 +156,11 @@ namespace WarmSnowTogether.Networking
       _connectPending = false;
       IsConnected = false;
       int hostProtocol = packet != null ? packet.ProtocolVersion : -1;
+      string reason = "CONNECT REJECTED: host protocol " + hostProtocol + " != local " + NetworkManager.ProtocolVersion;
       Logger.LogWarning($"[Client] Connection rejected by host {senderId} (host protocol={hostProtocol}, local={NetworkManager.ProtocolVersion}). Halting connection attempts.");
-      try
-      {
-        if (SteamLobbyManager.Instance != null)
-        {
-          SteamLobbyManager.Instance.SetStatus("CONNECT REJECTED: host protocol " + hostProtocol
-            + " != local " + NetworkManager.ProtocolVersion);
-        }
-      }
-      catch (System.Exception)
-      {
-      }
+      NetworkManager network = NetworkManager.Instance;
+      if (network != null) network.NotifyClientLostHost(reason);
+      else Disconnect();
     }
 
     // Called by NetworkManager when the host sends a Disconnect packet (host left / shut down).
@@ -191,11 +177,12 @@ namespace WarmSnowTogether.Networking
       IsConnected = false;
       _connectPending = false;
       NetworkManager network = NetworkManager.Instance;
-      if (network != null) network.NotifyClientLostHost();
+      if (network != null) network.NotifyClientLostHost("P2P SESSION LOST: disconnected from host");
     }
 
     public void Shutdown()
     {
+      _positionThrottle.Reset();
       Disconnect();
       if (_p2p != null)
       {
