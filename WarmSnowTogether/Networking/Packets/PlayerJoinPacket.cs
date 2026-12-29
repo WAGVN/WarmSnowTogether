@@ -3,25 +3,28 @@ using UnityEngine;
 using WarmSnowTogether.Networking.Interfaces;
 using WarmSnowTogether.Networking.Enums;
 
-public class PlayerJoinPacket : INetworkPacket
+namespace WarmSnowTogether.Networking.Packets
 {
-    public PacketType Type => PacketType.PlayerJoin;
-    public ulong PlayerId;
-    public Vector2 Position;
-    public float Rotation;
-
-    public void Serialize(BinaryWriter writer)
+    public class PlayerJoinPacket : INetworkPacket
     {
-        writer.Write(PlayerId);
-        writer.Write(Position.x);
-        writer.Write(Position.y);
-        writer.Write(Rotation);
-    }
+        public PacketType Type => PacketType.PlayerJoin;
+        public ulong PlayerId;
+        public Vector2 Position;
+        public float Rotation;
 
-    public void Deserialize(BinaryReader reader)
-    {
-        PlayerId = reader.ReadUInt64();
-        Position = new Vector2(reader.ReadSingle(), reader.ReadSingle());
-        Rotation = reader.ReadSingle();
+        public void Serialize(BinaryWriter writer)
+        {
+            writer.Write(PlayerId);
+            writer.Write(Position.x);
+            writer.Write(Position.y);
+            writer.Write(Rotation);
+        }
+
+        public void Deserialize(BinaryReader reader)
+        {
+            PlayerId = reader.ReadUInt64();
+            Position = new Vector2(reader.ReadSingle(), reader.ReadSingle());
+            Rotation = reader.ReadSingle();
+        }
     }
 }

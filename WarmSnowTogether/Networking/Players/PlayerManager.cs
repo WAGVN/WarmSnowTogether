@@ -55,6 +55,12 @@ namespace WarmSnowTogether.Networking
     // the player rigidbody is reached through cached reflection instead of the Rigidbody2D type.
     private static FieldInfo _playerRigidbodyField;
     private static PropertyInfo _rbVelocityProperty;
+    private static PropertyInfo _rbPositionProperty;
+
+    private PlayerAnimControl _cachedLocalPlayer;
+    private Component _cachedUpSkel;
+    private Component _cachedDownSkel;
+    private Component _cachedSideSkel;
 
     // The local player is always the PlayerAnimControl singleton.
     public PlayerAnimControl LocalPlayer
@@ -95,6 +101,11 @@ namespace WarmSnowTogether.Networking
     // fresh local player skeletons.
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
+      _cachedLocalPlayer = null;
+      _cachedUpSkel = null;
+      _cachedDownSkel = null;
+      _cachedSideSkel = null;
+      SkeletonAnimUtil.ClearCache();
       ClearAll();
       Logger.LogInfo("[WST][Players] scene loaded (" + scene.name + "), remote avatars cleared");
     }
@@ -105,25 +116,18 @@ namespace WarmSnowTogether.Networking
 
     public PlayerPositionPacket CreateLocalPositionPacket(ulong localSteamId)
     {
-      PlayerPositionPacket packet = new PlayerPositionPacket();
-      packet.PlayerId = localSteamId;
-      packet.Position = Vector2.zero;
-      packet.Velocity = Vector2.zero;
-      packet.Rotation = 0f;
-      packet.IsGrounded = false;
-      packet.IsDodgeRolling = false;
-      packet.AnimationState = 0;
-      packet.SpriteId = -1;
-      packet.FlipX = false;
-      packet.DirIndex = 1; // DIR.DOWN
-      packet.AnimName = "";
-
       PlayerAnimControl player = PlayerAnimControl.instance;
       if (player == null)
       {
-        // Still a valid packet (spawn-free zero state) so callers do not need a null check.
-        return packet;
+        return null;
       }
+
+      PlayerPositionPacket packet = new PlayerPositionPacket();
+      packet.PlayerId = localSteamId;
+      packet.Velocity = Vector2.zero;
+      packet.IsDodgeRolling = false;
+      packet.AnimationState = 0;
+      packet.SpriteId = -1;
 
       Vector3 position = player.transform.position;
       packet.Position = new Vector2(position.x, position.y);
@@ -160,7 +164,13 @@ namespace WarmSnowTogether.Networking
       if (dirIndex < 0 || dirIndex > 3) dirIndex = 1;
       packet.DirIndex = dirIndex;
 
-      string animName = SkeletonAnimUtil.GetPlayerAnimationName(player.transform, dirIndex);
+      EnsureLocalSkeletonCache(player);
+      Component activeSkel = dirIndex == 0 ? _cachedUpSkel : (dirIndex == 1 ? _cachedDownSkel : _cachedSideSkel);
+      string animName = SkeletonAnimUtil.GetAnimationName(activeSkel);
+      if (string.IsNullOrEmpty(animName))
+      {
+        animName = SkeletonAnimUtil.GetPlayerAnimationName(player.transform, dirIndex);
+      }
 
       // The player root transform is never flipped (PlayerAnimControl.cs has no
       // transform.localScale writes). Only two cases mirror a skeleton:
@@ -175,6 +185,21 @@ namespace WarmSnowTogether.Networking
       packet.IsDodgeRolling = animName.IndexOf("dash", StringComparison.OrdinalIgnoreCase) >= 0;
 
       return packet;
+    }
+
+    private void EnsureLocalSkeletonCache(PlayerAnimControl player)
+    {
+      if (player == null) return;
+      if (ReferenceEquals(player, _cachedLocalPlayer)
+          && (_cachedUpSkel != null || _cachedDownSkel != null || _cachedSideSkel != null))
+      {
+        return;
+      }
+      _cachedLocalPlayer = player;
+      Transform root = player.transform;
+      _cachedUpSkel = SkeletonAnimUtil.FindPlayerSkeletonAnimation(root, 0);
+      _cachedDownSkel = SkeletonAnimUtil.FindPlayerSkeletonAnimation(root, 1);
+      _cachedSideSkel = SkeletonAnimUtil.FindPlayerSkeletonAnimation(root, 2);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -237,6 +262,20 @@ namespace WarmSnowTogether.Networking
       Logger.LogInfo("[WST][Players] spawned remote player " + steamId + " at " + position.x + "," + position.y);
     }
 
+    public bool TryGetRemotePlayerTransform(ulong steamId, out Vector2 position, out float rotation)
+    {
+      position = Vector2.zero;
+      rotation = 0f;
+      if (_remotePlayers.TryGetValue(steamId, out RemotePlayerAvatar avatar) && avatar != null)
+      {
+        Vector3 pos = avatar.transform.position;
+        position = new Vector2(pos.x, pos.y);
+        rotation = avatar.transform.eulerAngles.z;
+        return true;
+      }
+      return false;
+    }
+
     public void RemoveRemotePlayer(ulong steamId)
     {
       RemotePlayerAvatar avatar;
@@ -284,8 +323,8 @@ namespace WarmSnowTogether.Networking
         try
         {
           Type rbType = rigidbody.GetType();
-          PropertyInfo positionProperty = rbType.GetProperty("position");
-          if (positionProperty != null) positionProperty.SetValue(rigidbody, new Vector2(position.x, position.y), null);
+          if (_rbPositionProperty == null) _rbPositionProperty = rbType.GetProperty("position");
+          if (_rbPositionProperty != null) _rbPositionProperty.SetValue(rigidbody, new Vector2(position.x, position.y), null);
           if (_rbVelocityProperty == null) _rbVelocityProperty = rbType.GetProperty("velocity");
           if (_rbVelocityProperty != null) _rbVelocityProperty.SetValue(rigidbody, Vector2.zero, null);
         }
@@ -327,6 +366,62 @@ namespace WarmSnowTogether.Networking
         // Steamworks not initialised yet (or the type failed to load): treat as "unknown".
         return 0UL;
       }
+    }
+  }
+
+  // Adaptive local position sender shared by HostController and ClientController:
+  // sends at 20 Hz while moving/animating and throttles down to a 4 Hz heartbeat when idle.
+  internal sealed class PositionSyncThrottle
+  {
+    private const float ActivePositionSendInterval = 0.05f;
+    private const float IdlePositionSendInterval = 0.25f;
+
+    private bool _hasLast;
+    private float _lastSendTime;
+    private Vector2 _lastPos;
+    private float _lastRot;
+    private int _lastDir;
+    private bool _lastFlip;
+    private string _lastAnim;
+
+    public void Reset()
+    {
+      _hasLast = false;
+      _lastSendTime = 0f;
+      _lastAnim = null;
+    }
+
+    public PlayerPositionPacket TryCreateDuePacket(ulong localId, float now)
+    {
+      if (_hasLast && now - _lastSendTime < ActivePositionSendInterval)
+      {
+        return null;
+      }
+
+      PlayerPositionPacket packet = PlayerManager.Instance.CreateLocalPositionPacket(localId);
+      if (packet == null) return null;
+
+      bool idleElapsed = !_hasLast || (now - _lastSendTime >= IdlePositionSendInterval);
+      bool changed = !_hasLast
+          || (packet.Position - _lastPos).sqrMagnitude > 0.0004f
+          || Mathf.Abs(Mathf.DeltaAngle(_lastRot, packet.Rotation)) > 0.5f
+          || packet.DirIndex != _lastDir
+          || packet.FlipX != _lastFlip
+          || !string.Equals(packet.AnimName, _lastAnim, StringComparison.Ordinal);
+
+      if (!idleElapsed && !changed)
+      {
+        return null;
+      }
+
+      _hasLast = true;
+      _lastSendTime = now;
+      _lastPos = packet.Position;
+      _lastRot = packet.Rotation;
+      _lastDir = packet.DirIndex;
+      _lastFlip = packet.FlipX;
+      _lastAnim = packet.AnimName;
+      return packet;
     }
   }
 }

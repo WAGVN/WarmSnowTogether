@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
+using Logger = WarmSnowTogether.Systems.Logging.Logger;
 namespace WarmSnowTogether.Networking.Steam
 {
   internal static class SteamCallbackRouter
@@ -21,8 +22,9 @@ namespace WarmSnowTogether.Networking.Steam
     public static void Invoke(int handlerIndex, object callbackData)
     {
       if (callbackData != null)
-        WarmSnowTogether.Systems.Logging.Debug.Log($"[SteamCallback] Invoke called with handlerIndex={handlerIndex}, dataType={callbackData.GetType().Name}");
+        Logger.LogDebug($"[SteamCallback] Invoke called with handlerIndex={handlerIndex}, dataType={callbackData.GetType().Name}");
 
+      Action<object> handler;
       lock (_lock)
       {
         if (handlerIndex < 0 || handlerIndex >= _handlers.Count)
@@ -30,8 +32,9 @@ namespace WarmSnowTogether.Networking.Steam
           WarmSnowTogether.Systems.Logging.Debug.LogWarning($"[SteamCallback] Invalid handler index {handlerIndex} (count={_handlers.Count})");
           return;
         }
-        _handlers[handlerIndex]?.Invoke(callbackData);
+        handler = _handlers[handlerIndex];
       }
+      handler?.Invoke(callbackData);
     }
     // [WST NetSync v1] Reusable handle for a Steamworks.CallResult<T> instance.
     // The game ships an integrated Steamworks.NET build whose API is:

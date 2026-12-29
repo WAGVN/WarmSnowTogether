@@ -4,6 +4,7 @@ using UnityEngine.SceneManagement;
 using WarmSnowTogether.Networking;
 using WarmSnowTogether.Networking.Entities;
 using WarmSnowTogether.Networking.Loot;
+using WarmSnowTogether.Networking.Steam;
 using WarmSnowTogether.Networking.Sync;
 using WarmSnowTogether.Systems.Logging;
 using Logger = WarmSnowTogether.Systems.Logging.Logger;
@@ -18,6 +19,7 @@ namespace WarmSnowTogether.Core
   public class WarmSnowTogetherMod : BaseUnityPlugin
   {
     public static WarmSnowTogetherMod Instance { get; private set; }
+    private bool _quittingHandled;
 
     private void Awake()
     {
@@ -58,9 +60,7 @@ namespace WarmSnowTogether.Core
         EnemySyncManager.Instance.gameObject.SetActive(true);
         EnemySyncManager.Instance.Initialise();
 
-        // [WST Loot Sync v1] Host-authoritative loot mirroring. The whole framework is active, but it
-        // stays 100% inactive until LootHookAdapter.Ready is set to true (after the reverse-engineering
-        // TODOs in LootHookAdapter.cs are filled in), so shipping this build cannot change loot behaviour.
+        // [WST Loot Sync v1] Host-authoritative loot mirroring (synced drops + shared pickup).
         LootSyncManager.Instance.gameObject.SetActive(true);
         LootSyncManager.Instance.Initialise();
 
@@ -91,9 +91,34 @@ namespace WarmSnowTogether.Core
       }
     }
 
+    private void OnApplicationQuit()
+    {
+      LeaveMultiplayerOnQuit();
+    }
+
     private void OnDestroy()
     {
       SceneManager.sceneLoaded -= OnSceneLoaded;
+      LeaveMultiplayerOnQuit();
+    }
+
+    private void LeaveMultiplayerOnQuit()
+    {
+      if (_quittingHandled) return;
+      _quittingHandled = true;
+      try
+      {
+        SteamLobbyManager lobby = SteamLobbyManager.Instance;
+        NetworkManager nm = NetworkManager.Instance;
+        if (lobby != null && (lobby.IsInLobby || (nm != null && (nm.IsHost || nm.IsClient))))
+        {
+          lobby.LeaveLobby();
+        }
+      }
+      catch (System.Exception ex)
+      {
+        Logger.LogWarning($"[WST] LeaveMultiplayerOnQuit failed: {ex.Message}");
+      }
     }
 
     private void Update()

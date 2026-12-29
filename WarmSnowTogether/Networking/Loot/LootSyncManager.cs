@@ -66,6 +66,8 @@ namespace WarmSnowTogether.Networking.Loot
       public Transform InitialParent;
       public bool InitialActive;
       public float RegisteredAt;
+      public bool Broadcasted;
+      public bool Enriched;
     }
 
     // host: netId -> 房主原物
@@ -101,7 +103,7 @@ namespace WarmSnowTogether.Networking.Loot
     private static float _lootSourceGraceUntil;
     private static bool _hasLootSourceContextTargets;
     private static MethodInfo _lootSourceEnterMethod;
-    private static MethodInfo _lootSourceExitMethod;
+    private static MethodInfo _lootSourceFinalizerMethod;
 
     private bool SyncActive
     {
@@ -116,13 +118,24 @@ namespace WarmSnowTogether.Networking.Loot
 
     private void Awake()
     {
-      DontDestroyOnLoad(gameObject);
-      SceneManager.sceneLoaded += OnSceneLoaded;
+      if (_instance == null)
+      {
+        _instance = this;
+        DontDestroyOnLoad(gameObject);
+        SceneManager.sceneLoaded += OnSceneLoaded;
+      }
+      else if (_instance != this)
+      {
+        Destroy(gameObject);
+      }
     }
 
     private void OnDestroy()
     {
-      SceneManager.sceneLoaded -= OnSceneLoaded;
+      if (_instance == this)
+      {
+        SceneManager.sceneLoaded -= OnSceneLoaded;
+      }
     }
 
     // 由 WarmSnowTogetherMod.Start 调用一次。
@@ -274,9 +287,9 @@ namespace WarmSnowTogether.Networking.Loot
       }
     }
 
-    // 给 LootHookAdapter.LootSourceContextTargets 里的入口方法打 prefix/postfix：
+    // 给 LootHookAdapter.LootSourceContextTargets 里的入口方法打 prefix/finalizer：
     //   prefix: _lootSourceDepth++
-    //   postfix: _lootSourceDepth-- 并给一个宽限窗口（覆盖协程/延迟生成的掉落物）
+    //   finalizer: 即使目标方法抛异常也能确保 _lootSourceDepth--，并开启宽限窗口（覆盖协程/延迟生成）
     private void InstallLootSourceContextHooks()
     {
       if (!LootHookAdapter.FilterToLootSourceContext) return;
@@ -290,9 +303,9 @@ namespace WarmSnowTogether.Networking.Loot
 
       _lootSourceEnterMethod = typeof(LootSyncManager).GetMethod(
           "LootSourceContextEnter", BindingFlags.Static | BindingFlags.NonPublic);
-      _lootSourceExitMethod = typeof(LootSyncManager).GetMethod(
-          "LootSourceContextExit", BindingFlags.Static | BindingFlags.NonPublic);
-      if (_lootSourceEnterMethod == null || _lootSourceExitMethod == null) return;
+      _lootSourceFinalizerMethod = typeof(LootSyncManager).GetMethod(
+          "LootSourceContextFinalizer", BindingFlags.Static | BindingFlags.NonPublic);
+      if (_lootSourceEnterMethod == null || _lootSourceFinalizerMethod == null) return;
 
       _hasLootSourceContextTargets = true;
       for (int i = 0; i < specs.Length; i++)
@@ -310,7 +323,7 @@ namespace WarmSnowTogether.Networking.Loot
           }
           _harmony.Patch(target,
               prefix: new HarmonyMethod(_lootSourceEnterMethod),
-              postfix: new HarmonyMethod(_lootSourceExitMethod));
+              finalizer: new HarmonyMethod(_lootSourceFinalizerMethod));
           Logger.LogDebug("[WST][Loot] 已挂掉落来源入口: " + spec.TargetType.Name + "." + spec.MethodName);
         }
         catch (Exception ex)
@@ -325,16 +338,22 @@ namespace WarmSnowTogether.Networking.Loot
       _lootSourceDepth++;
     }
 
-    private static void LootSourceContextExit()
+    private static Exception LootSourceContextFinalizer(Exception __exception)
     {
       if (_lootSourceDepth > 0) _lootSourceDepth--;
       _lootSourceGraceUntil = Time.unscaledTime + LootHookAdapter.LootSourceContextGraceSeconds;
+      return __exception;
     }
 
     private static bool IsInLootSourceContext()
     {
       if (!_hasLootSourceContextTargets) return true;   // 未配置入口时不过滤（保守）
       return _lootSourceDepth > 0 || Time.unscaledTime <= _lootSourceGraceUntil;
+    }
+
+    internal static bool IsInLootSourceContextInternal()
+    {
+      return IsInLootSourceContext();
     }
 
     // 掉落物组件生命周期 postfix（ComponentHookTargets）：
@@ -479,9 +498,9 @@ namespace WarmSnowTogether.Networking.Loot
       TrackedLoot tracked;
       if (!_hostLoot.TryGetValue(netId, out tracked) || tracked == null) return;
       GameObject dropObject = tracked.GameObject;
-      if (dropObject == null)
+      if (dropObject == null || IsLootGone(tracked))
       {
-        RemoveHostLoot(netId, true, false);
+        RemoveHostLoot(netId, false, false);
         return;
       }
       try
@@ -493,13 +512,17 @@ namespace WarmSnowTogether.Networking.Loot
       catch (Exception)
       {
       }
-      try
+      if (!tracked.Enriched)
       {
-        LootHookAdapter.EnrichDescriptor(dropObject, tracked.Descriptor);
-      }
-      catch (Exception ex)
-      {
-        Logger.LogDebug("[WST][Loot] EnrichDescriptor 调用失败: " + ex.Message);
+        try
+        {
+          LootHookAdapter.EnrichDescriptor(dropObject, tracked.Descriptor);
+          tracked.Enriched = true;
+        }
+        catch (Exception ex)
+        {
+          Logger.LogDebug("[WST][Loot] EnrichDescriptor 调用失败: " + ex.Message);
+        }
       }
 
       HostController host = GetHostController();
@@ -513,6 +536,7 @@ namespace WarmSnowTogether.Networking.Loot
       try
       {
         host.Broadcast(BuildSpawnPacket(tracked), 0UL, true);
+        tracked.Broadcasted = true;
       }
       catch (Exception ex)
       {
@@ -566,11 +590,12 @@ namespace WarmSnowTogether.Networking.Loot
     // 删除房主端的一条掉落物，并（可选）通知所有客户端该 netId 已被捡走。
     // destroyIfAlive：拾取/回收的情况不要 Destroy（游戏自己会把它归还对象池）；
     //                客户端远程捡走的情况才需要销毁房主原物。
-    private void RemoveHostLoot(int netId, bool notifyClients, bool destroyIfAlive = true)
+    private void RemoveHostLoot(int netId, bool notifyClients, bool destroyIfAlive = true, ulong byPlayerId = 0UL, ulong excludeId = 0UL)
     {
       TrackedLoot tracked;
       if (!_hostLoot.TryGetValue(netId, out tracked)) return;
       _hostLoot.Remove(netId);
+      bool wasBroadcasted = tracked != null && tracked.Broadcasted;
       if (tracked != null)
       {
         // 池对象会被重复 Pop（同一个 GameObject 复用），必须放开 instance id 去重，
@@ -589,15 +614,15 @@ namespace WarmSnowTogether.Networking.Loot
         }
       }
 
-      if (!notifyClients) return;
+      if (!notifyClients || !wasBroadcasted) return;
       HostController host = GetHostController();
       if (host == null) return;
       try
       {
         LootConsumedPacket packet = new LootConsumedPacket();
         packet.NetId = netId;
-        packet.ByPlayerId = GetLocalSteamId();
-        host.Broadcast(packet, 0UL, true);
+        packet.ByPlayerId = byPlayerId != 0UL ? byPlayerId : GetLocalSteamId();
+        host.Broadcast(packet, excludeId, true);
       }
       catch (Exception ex)
       {
@@ -621,11 +646,12 @@ namespace WarmSnowTogether.Networking.Loot
       foreach (KeyValuePair<int, TrackedLoot> entry in _hostLoot)
       {
         TrackedLoot tracked = entry.Value;
-        if (tracked == null || tracked.GameObject == null) continue;
+        if (tracked == null || tracked.GameObject == null || IsLootGone(tracked)) continue;
         try
         {
           RefreshDescriptorFromObject(tracked);
           network.SendPacket(targetSteamId, BuildSpawnPacket(tracked), true);
+          tracked.Broadcasted = true;
           sent++;
         }
         catch (Exception ex)
@@ -638,20 +664,26 @@ namespace WarmSnowTogether.Networking.Loot
 
     private void RefreshDescriptorFromObject(TrackedLoot tracked)
     {
-      if (tracked == null || tracked.GameObject == null) return;
-      LootDescriptor fresh;
-      if (LootHookAdapter.TryBuildDescriptor(tracked.GameObject, out fresh) && fresh != null)
+      if (tracked == null || tracked.GameObject == null || tracked.Descriptor == null) return;
+      try
+      {
+        Transform t = tracked.GameObject.transform;
+        tracked.Descriptor.Position = new Vector2(t.position.x, t.position.y);
+        tracked.Descriptor.Rotation = t.eulerAngles.z;
+      }
+      catch (Exception)
+      {
+      }
+      if (!tracked.Enriched)
       {
         try
         {
-          Transform t = tracked.GameObject.transform;
-          fresh.Position = new Vector2(t.position.x, t.position.y);
-          fresh.Rotation = t.eulerAngles.z;
+          LootHookAdapter.EnrichDescriptor(tracked.GameObject, tracked.Descriptor);
+          tracked.Enriched = true;
         }
         catch (Exception)
         {
         }
-        tracked.Descriptor = fresh;
       }
     }
 
@@ -761,7 +793,7 @@ namespace WarmSnowTogether.Networking.Loot
       }
     }
 
-    public void HandleLootConsumed(LootConsumedPacket packet)
+    public void HandleLootConsumed(ulong senderId, LootConsumedPacket packet)
     {
       try
       {
@@ -771,6 +803,10 @@ namespace WarmSnowTogether.Networking.Loot
 
         if (network.IsClient)
         {
+          if (network.Client == null || !network.Client.IsConnected || senderId != network.Client.HostId)
+          {
+            return;
+          }
           _consumedIds.Add(packet.NetId);
           RemoveClientMirror(packet.NetId);
           return;
@@ -778,10 +814,14 @@ namespace WarmSnowTogether.Networking.Loot
 
         if (network.IsHost)
         {
+          if (network.Host == null || !network.Host.IsConnectedClient(senderId))
+          {
+            return;
+          }
           // 客户端先捡到了：房主删除原物，并把这个 netId 已消失的事实广播给其它客户端。
           if (_hostLoot.ContainsKey(packet.NetId))
           {
-            RemoveHostLoot(packet.NetId, true, true);
+            RemoveHostLoot(packet.NetId, true, true, senderId, senderId);
           }
         }
       }
@@ -829,6 +869,7 @@ namespace WarmSnowTogether.Networking.Loot
       {
         int netId = _removeBuffer[i];
         _clientMirrors.Remove(netId);
+        _consumedIds.Add(netId);
         // 没有安装拾取钩子时的兜底：镜像对象消失就认为被捡走，通知房主删除原物。
         SendConsumedToHost(netId);
       }
@@ -959,20 +1000,17 @@ namespace WarmSnowTogether.Networking.Loot
       _consumedIds.Clear();
       _removeBuffer.Clear();
       _capWarned = false;
+      _lootSourceDepth = 0;
+      _lootSourceGraceUntil = 0f;
       _lastSceneLoadTime = Time.unscaledTime;
       Logger.LogDebug("[WST][Loot] 场景 '" + scene.name + "' 已加载，掉落物跟踪表已清空。");
     }
 
-    // 网络会话结束时由 NetworkManager 调用：清空所有跟踪（不销毁房主原物/客户端镜像以外的东西）。
+    // 网络会话结束时由 NetworkManager 调用：只销毁客户端镜像，绝不销毁房主原物。
     public void ClearAll()
     {
       try
       {
-        foreach (KeyValuePair<int, TrackedLoot> entry in _hostLoot)
-        {
-          TrackedLoot tracked = entry.Value;
-          if (tracked != null && tracked.GameObject != null) UnityEngine.Object.Destroy(tracked.GameObject);
-        }
         _hostLoot.Clear();
 
         foreach (KeyValuePair<int, TrackedLoot> entry in _clientMirrors)
@@ -985,6 +1023,9 @@ namespace WarmSnowTogether.Networking.Loot
         _knownInstances.Clear();
         _consumedIds.Clear();
         _removeBuffer.Clear();
+        _capWarned = false;
+        _lootSourceDepth = 0;
+        _lootSourceGraceUntil = 0f;
       }
       catch (Exception ex)
       {

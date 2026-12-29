@@ -169,6 +169,25 @@ namespace WarmSnowTogether.Networking.Steam
         default: return "EResult " + result;
       }
     }
+
+    private static string DescribeLobbyEnterError(uint response)
+    {
+      switch (response)
+      {
+        case 2u: return "Lobby does not exist";
+        case 3u: return "Not allowed to join lobby";
+        case 4u: return "Lobby is full";
+        case 5u: return "Steam lobby error";
+        case 6u: return "Banned from lobby";
+        case 7u: return "Limited Steam account";
+        case 8u: return "Clan disabled";
+        case 9u: return "Community banned";
+        case 10u: return "Lobby member blocked you";
+        case 11u: return "You blocked a lobby member";
+        case 15u: return "Rate limit exceeded";
+        default: return "EChatRoomEnterResponse " + response;
+      }
+    }
     public void CreateLobby(int maxMembers = 4)
     {
       if (!IsInitialised)
@@ -293,22 +312,38 @@ namespace WarmSnowTogether.Networking.Steam
     }
     public void LeaveLobby()
     {
+      LeaveLobby(true);
+    }
+
+    public void LeaveLobby(bool shutdownNetwork)
+    {
       // 先断开网络角色：房主会给客户端发 Disconnect 包并清理替身；客户端会断开 P2P。
       // v1 只调用了 Steam 的 LeaveLobby，HostController/ClientController 仍在运行。
-      try
+      if (shutdownNetwork)
       {
-        Networking.NetworkManager network = Networking.NetworkManager.Instance;
-        if (network != null) network.Shutdown();
+        try
+        {
+          Networking.NetworkManager network = Networking.NetworkManager.Instance;
+          if (network != null && (network.IsHost || network.IsClient || network.CurrentRole != null))
+          {
+            network.Shutdown();
+          }
+        }
+        catch (Exception e)
+        {
+          Debug.LogWarning("[SteamLobby] Network shutdown while leaving lobby failed: " + e.Message);
+        }
       }
-      catch (Exception e)
-      {
-        Debug.LogWarning("[SteamLobby] Network shutdown while leaving lobby failed: " + e.Message);
-      }
+
+      ClearRichPresenceSafe();
 
       if (!IsInitialised)
       {
         IsInLobby = false;
         CurrentLobbyId = 0;
+        _lobbyCreatePending = false;
+        _lastJoinLobbyId = 0;
+        _lastJoinLobbyTime = 0f;
         SetStatus("not in lobby");
         return;
       }
@@ -316,6 +351,9 @@ namespace WarmSnowTogether.Networking.Steam
       {
         IsInLobby = false;
         CurrentLobbyId = 0;
+        _lobbyCreatePending = false;
+        _lastJoinLobbyId = 0;
+        _lastJoinLobbyTime = 0f;
         SetStatus("not in lobby");
         return;
       }
@@ -335,8 +373,25 @@ namespace WarmSnowTogether.Networking.Steam
       IsInLobby = false;
       CurrentLobbyId = 0;
       _lobbyCreatePending = false;
+      _lastJoinLobbyId = 0;
+      _lastJoinLobbyTime = 0f;
       SetStatus("LEFT LOBBY");
       Debug.Log("[SteamLobby] Left lobby.");
+    }
+
+    private static void ClearRichPresenceSafe()
+    {
+      try
+      {
+        if (SteamReflectionHelper.ClearRichPresenceMethod != null)
+        {
+          SteamReflectionHelper.ClearRichPresenceMethod.Invoke(null, null);
+        }
+      }
+      catch (Exception e)
+      {
+        Debug.LogWarning("[SteamLobby] Failed to clear rich presence: " + e.Message);
+      }
     }
     public void OpenInviteDialog()
     {
@@ -440,6 +495,7 @@ namespace WarmSnowTogether.Networking.Steam
     }
     private void OnLobbyCreated(object callbackData)
     {
+      if (!IsInitialised) return;
       try
       {
         if (callbackData == null) return;
@@ -458,10 +514,10 @@ namespace WarmSnowTogether.Networking.Steam
         uint result = ReadUIntField(callbackData, "m_eResult", "m_EResult");
         // [WST NetSync v1] a result arrived: the request is no longer pending.
         _lobbyCreatePending = false;
-        if (lobbyId == 0)
+        if ((result != 0u && result != 1u) || lobbyId == 0)
         {
           string reason = DescribeLobbyError(result);
-          Debug.LogWarning("[SteamLobby] LobbyCreated callback but lobby id was 0 (result=" + result + " => " + reason + ")");
+          Debug.LogWarning("[SteamLobby] LobbyCreated failed (lobbyId=" + lobbyId + ", result=" + result + " => " + reason + ")");
           Debug.LogError("[SteamLobby] Lobby creation failed: " + reason + " | Steam online=" + (TryGetSteamLoggedOn(out bool on) ? on.ToString() : "unknown"));
           SetStatus("CREATE LOBBY FAILED: " + reason + " [Steam online: " + (TryGetSteamLoggedOn(out bool on2) ? on2.ToString() : "?") + "]");
           return;
@@ -517,6 +573,7 @@ namespace WarmSnowTogether.Networking.Steam
     }
     private void OnGameLobbyJoinRequested(object callbackData)
     {
+      if (!IsInitialised) return;
       try
       {
         var type = callbackData.GetType();
@@ -546,8 +603,19 @@ namespace WarmSnowTogether.Networking.Steam
     }
     private void OnLobbyEnter(object callbackData)
     {
+      if (!IsInitialised) return;
       try
       {
+        uint enterResponse = ReadUIntField(callbackData, "m_EChatRoomEnterResponse", "m_eChatRoomEnterResponse");
+        if (enterResponse != 0u && enterResponse != 1u)
+        {
+          string reason = DescribeLobbyEnterError(enterResponse);
+          Debug.LogError("[SteamLobby] LobbyEnter failed: " + reason);
+          IsInLobby = false;
+          CurrentLobbyId = 0;
+          SetStatus("JOIN LOBBY FAILED: " + reason);
+          return;
+        }
         ulong lobbyId = ReadUlongField(callbackData, "m_ulSteamIDLobby", "m_SteamIDLobby");
         if (lobbyId == 0) return;
         bool alreadyInThisLobby = IsInLobby && CurrentLobbyId == lobbyId;
@@ -593,6 +661,7 @@ namespace WarmSnowTogether.Networking.Steam
     }
     private void OnRichPresenceJoinRequested(object callbackData)
     {
+      if (!IsInitialised) return;
       Debug.Log("[SteamLobby] ========== OnRichPresenceJoinRequested CALLBACK FIRED ==========");
       try
       {

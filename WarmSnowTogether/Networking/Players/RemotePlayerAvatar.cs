@@ -89,6 +89,7 @@ namespace WarmSnowTogether.Networking
     // Place the avatar immediately (used for the initial PlayerJoin spawn packet).
     public void SnapTo(Vector2 position, float rotation)
     {
+      if (!IsFinite(position.x) || !IsFinite(position.y) || !IsFinite(rotation)) return;
       _targetPosition = new Vector3(position.x, position.y, 0f);
       _targetRotation = rotation;
       _hasTarget = true;
@@ -101,6 +102,7 @@ namespace WarmSnowTogether.Networking
     public void Apply(PlayerPositionPacket packet)
     {
       if (packet == null) return;
+      if (!IsFinite(packet.Position.x) || !IsFinite(packet.Position.y) || !IsFinite(packet.Rotation)) return;
 
       _targetPosition = new Vector3(packet.Position.x, packet.Position.y, 0f);
       _targetRotation = packet.Rotation;
@@ -124,6 +126,11 @@ namespace WarmSnowTogether.Networking
       {
         transform.rotation = Quaternion.Euler(0f, 0f, _targetRotation);
       }
+    }
+
+    private static bool IsFinite(float value)
+    {
+      return !float.IsNaN(value) && !float.IsInfinity(value);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -150,12 +157,13 @@ namespace WarmSnowTogether.Networking
         if (!_built && !TryBuildVisual(player)) return;
         if (!_hasTarget) return;
 
-        transform.position = Vector3.Lerp(transform.position, _targetPosition, Time.deltaTime * PositionLerp);
+        float t = 1f - Mathf.Exp(-PositionLerp * Time.deltaTime);
+        transform.position = Vector3.Lerp(transform.position, _targetPosition, t);
         ApplyDirection();
         ApplyAnimation(false);
-        if (Time.time >= _nextSkinCheck)
+        if (Time.unscaledTime >= _nextSkinCheck)
         {
-          _nextSkinCheck = Time.time + 2f;
+          _nextSkinCheck = Time.unscaledTime + 2f;
           ApplySkinIfChanged(player, false);
         }
       }
@@ -458,6 +466,26 @@ namespace WarmSnowTogether.Networking
 
     private static readonly Dictionary<int, Playback> Cache = new Dictionary<int, Playback>();
 
+    internal static void ClearCache()
+    {
+      Cache.Clear();
+    }
+
+    internal static Component FindPlayerSkeletonAnimation(Transform playerTransform, int dirIndex)
+    {
+      if (playerTransform == null) return null;
+      try
+      {
+        Transform skeletonTransform = playerTransform.Find(SkeletonNameForDir(dirIndex));
+        if (skeletonTransform == null) return null;
+        return FindSkeletonAnimation(skeletonTransform.gameObject);
+      }
+      catch (Exception)
+      {
+        return null;
+      }
+    }
+
     internal static void SetLayerRecursively(GameObject root, int layer)
     {
       if (root == null) return;
@@ -552,18 +580,8 @@ namespace WarmSnowTogether.Networking
     // Animation name currently playing on the visible skeleton of the local player ("" if unknown).
     internal static string GetPlayerAnimationName(Transform playerTransform, int dirIndex)
     {
-      if (playerTransform == null) return "";
-      try
-      {
-        Transform skeletonTransform = playerTransform.Find(SkeletonNameForDir(dirIndex));
-        if (skeletonTransform == null) return "";
-        Component skeletonAnimation = FindSkeletonAnimation(skeletonTransform.gameObject);
-        return GetAnimationName(skeletonAnimation);
-      }
-      catch (Exception)
-      {
-        return "";
-      }
+      Component skeletonAnimation = FindPlayerSkeletonAnimation(playerTransform, dirIndex);
+      return GetAnimationName(skeletonAnimation);
     }
 
     // Returns true when the animation is now the active one on track 0 (either already playing or

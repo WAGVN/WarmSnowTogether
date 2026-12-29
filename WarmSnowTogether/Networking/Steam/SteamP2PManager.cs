@@ -68,10 +68,9 @@ namespace WarmSnowTogether.Networking.Steam
     private object _p2pSessionConnectFailCallback;
     private object _p2pSessionRequestCallback;
     private const int CHANNEL_INDEX = 0;
-    private const int MAX_PACKETS_PER_READ = 32;
+    private const int MAX_PACKETS_PER_READ = 128;
     private const int MAX_PACKETS_DISPATCHED_PER_FRAME = 256;
     private const int MAX_INCOMING_PACKET_BYTES = 64 * 1024;
-    private const float READ_PACKETS_INTERVAL_SECONDS = 0.05f;
 
     public bool IsInitialised { get; private set; }
     public ulong LocalSteamID { get; private set; }
@@ -80,6 +79,10 @@ namespace WarmSnowTogether.Networking.Steam
     private float _nextSteamIdAttemptTime;
     private Assembly _steamworksAssembly;
     private Type _csteamIdType;
+    private readonly byte[] _readBuffer = new byte[MAX_INCOMING_PACKET_BYTES];
+    private readonly object[] _availArgs = new object[2];
+    private readonly object[] _readArgs = new object[5];
+    private object _reusableSenderCSteamId;
 
     private readonly ConcurrentQueue<IncomingPacket> _incomingPacketQueue = new ConcurrentQueue<IncomingPacket>();
 
@@ -97,7 +100,6 @@ namespace WarmSnowTogether.Networking.Steam
     public event Action<ulong> OnP2PSessionRequest;
     public event Action<ulong> OnP2PSessionFailed;
 
-    private float _lastReadPacketsTime;
     private float _nextReadErrorLogTime;
     private float _nextDispatchErrorLogTime;
     private float _nextSendErrorLogTime;
@@ -109,7 +111,6 @@ namespace WarmSnowTogether.Networking.Steam
     {
       IsInitialised = false;
       LocalSteamID = 0;
-      _lastReadPacketsTime = -READ_PACKETS_INTERVAL_SECONDS;
     }
 
     public void Initialise()
@@ -132,7 +133,6 @@ namespace WarmSnowTogether.Networking.Steam
         _steamIdRetrieved = false;
         _nextSteamIdAttemptTime = 0f;
         Debug.Log("Steam P2P Manager Initialised. Local SteamID will be retrieved when Steamworks is ready.");
-        _lastReadPacketsTime = -READ_PACKETS_INTERVAL_SECONDS;
         IsInitialised = true;
       }
       catch (System.Exception ex)
@@ -148,6 +148,7 @@ namespace WarmSnowTogether.Networking.Steam
     {
       _p2pSessionRequestCallback = null;
       _p2pSessionConnectFailCallback = null;
+      _pendingSessionCloses.Clear();
       while (_incomingPacketQueue.TryDequeue(out _)) { }
       IsInitialised = false;
       Debug.Log("SteamP2PManager shutdown, callbacks cleared");
@@ -164,12 +165,7 @@ namespace WarmSnowTogether.Networking.Steam
         TryRetrieveSteamId();
       }
 
-      float currentTime = Time.unscaledTime;
-      if (currentTime - _lastReadPacketsTime >= READ_PACKETS_INTERVAL_SECONDS)
-      {
-        _lastReadPacketsTime = currentTime;
-        ReadPackets();
-      }
+      ReadPackets();
 
       ProcessPendingSessionCloses();
 
@@ -314,6 +310,7 @@ namespace WarmSnowTogether.Networking.Steam
     private bool TryAcceptP2PSession(ulong remoteSteamId)
     {
       if (remoteSteamId == 0) return false;
+      CancelPendingSessionClose(remoteSteamId);
       try
       {
         if (SteamReflectionHelper.AcceptP2PSessionMethod == null)
@@ -363,10 +360,33 @@ namespace WarmSnowTogether.Networking.Steam
     {
       if (!IsInitialised || remoteSteamId == 0) return;
       if (delaySeconds < 0f) delaySeconds = 0f;
+      float executeTime = Time.unscaledTime + delaySeconds;
+      for (int i = 0; i < _pendingSessionCloses.Count; i++)
+      {
+        if (_pendingSessionCloses[i].RemoteSteamId == remoteSteamId)
+        {
+          PendingSessionClose updated = _pendingSessionCloses[i];
+          updated.ExecuteTime = executeTime;
+          _pendingSessionCloses[i] = updated;
+          return;
+        }
+      }
       PendingSessionClose pending = new PendingSessionClose();
       pending.RemoteSteamId = remoteSteamId;
-      pending.ExecuteTime = Time.unscaledTime + delaySeconds;
+      pending.ExecuteTime = executeTime;
       _pendingSessionCloses.Add(pending);
+    }
+
+    public void CancelPendingSessionClose(ulong remoteSteamId)
+    {
+      if (remoteSteamId == 0 || _pendingSessionCloses.Count == 0) return;
+      for (int i = _pendingSessionCloses.Count - 1; i >= 0; i--)
+      {
+        if (_pendingSessionCloses[i].RemoteSteamId == remoteSteamId)
+        {
+          _pendingSessionCloses.RemoveAt(i);
+        }
+      }
     }
 
     private void ProcessPendingSessionCloses()
@@ -409,48 +429,52 @@ namespace WarmSnowTogether.Networking.Steam
         var readMethod = SteamReflectionHelper.ReadP2PPacketMethod;
         if (isAvailableMethod == null || readMethod == null) return;
 
-        if (_csteamIdType == null && _steamworksAssembly != null)
+        if (_csteamIdType == null)
         {
-          _csteamIdType = _steamworksAssembly.GetType("Steamworks.CSteamID");
+          _csteamIdType = SteamReflectionHelper.CSteamIdType
+            ?? (_steamworksAssembly != null ? _steamworksAssembly.GetType("Steamworks.CSteamID") : null);
         }
         if (_csteamIdType == null) return;
+        if (_reusableSenderCSteamId == null)
+        {
+          _reusableSenderCSteamId = Activator.CreateInstance(_csteamIdType);
+        }
 
         int packetsRead = 0;
         while (packetsRead++ < MAX_PACKETS_PER_READ)
         {
-          uint msgSize = 0;
-          object[] availArgs = new object[] { msgSize, CHANNEL_INDEX };
-          bool isAvailable = (bool)isAvailableMethod.Invoke(null, availArgs);
+          _availArgs[0] = 0u;
+          _availArgs[1] = CHANNEL_INDEX;
+          bool isAvailable = (bool)isAvailableMethod.Invoke(null, _availArgs);
           if (!isAvailable) break;
-          msgSize = (uint)availArgs[0];
+          uint msgSize = (uint)_availArgs[0];
 
-          // Always consume the packet: leaving it in Steam's queue would block every later packet.
-          byte[] data = new byte[msgSize];
-          object senderCSteamID = Activator.CreateInstance(_csteamIdType);
-          uint actualMsgSize = 0;
-          object[] readArgs = new object[] { data, msgSize, actualMsgSize, senderCSteamID, CHANNEL_INDEX };
-          bool readSuccess = (bool)readMethod.Invoke(null, readArgs);
-          actualMsgSize = (uint)readArgs[2];
-          senderCSteamID = readArgs[3];
+          // Always drain Steam's queue into the fixed 64KB buffer first so malformed sizes cannot OOM.
+          _readArgs[0] = _readBuffer;
+          _readArgs[1] = (uint)MAX_INCOMING_PACKET_BYTES;
+          _readArgs[2] = 0u;
+          _readArgs[3] = _reusableSenderCSteamId;
+          _readArgs[4] = CHANNEL_INDEX;
+          bool readSuccess = (bool)readMethod.Invoke(null, _readArgs);
+          uint actualMsgSize = (uint)_readArgs[2];
+          object senderCSteamID = _readArgs[3];
+
+          if (msgSize == 0 || msgSize > MAX_INCOMING_PACKET_BYTES || actualMsgSize > MAX_INCOMING_PACKET_BYTES)
+          {
+            if ((msgSize > MAX_INCOMING_PACKET_BYTES || actualMsgSize > MAX_INCOMING_PACKET_BYTES)
+                && Time.unscaledTime >= _nextSizeWarnTime)
+            {
+              _nextSizeWarnTime = Time.unscaledTime + 5f;
+              Debug.LogWarning("[SteamP2P] Dropping oversized incoming packet: msgSize=" + msgSize + ", actual=" + actualMsgSize + " bytes.");
+            }
+            continue;
+          }
 
           if (readSuccess && actualMsgSize > 0)
           {
-            if (actualMsgSize > MAX_INCOMING_PACKET_BYTES)
-            {
-              if (Time.unscaledTime >= _nextSizeWarnTime)
-              {
-                _nextSizeWarnTime = Time.unscaledTime + 5f;
-                Debug.LogWarning("[SteamP2P] Dropping oversized incoming packet: " + actualMsgSize + " bytes.");
-              }
-              continue;
-            }
             ulong senderId = ExtractSteamID(senderCSteamID);
-            if (actualMsgSize != data.Length)
-            {
-              byte[] trimmedData = new byte[actualMsgSize];
-              Array.Copy(data, trimmedData, actualMsgSize);
-              data = trimmedData;
-            }
+            byte[] data = new byte[actualMsgSize];
+            Buffer.BlockCopy(_readBuffer, 0, data, 0, (int)actualMsgSize);
             Logger.LogDebug($"[SteamP2P] Received packet from {senderId}, size={actualMsgSize}");
             _incomingPacketQueue.Enqueue(new IncomingPacket(senderId, data));
           }
@@ -500,6 +524,8 @@ namespace WarmSnowTogether.Networking.Steam
     private ulong ExtractSteamID(object cSteamID)
     {
       if (cSteamID == null) return 0;
+      ulong fastId = SteamReflectionHelper.ExtractSteamIdFromCSteamID(cSteamID);
+      if (fastId != 0UL) return fastId;
       if (cSteamID is ulong ul)
       {
         return ul;

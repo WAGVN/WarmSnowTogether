@@ -1,11 +1,11 @@
-        using System;
+using System;
 using System.Reflection;
 
 namespace WarmSnowTogether.Networking.Steam
 {
     public static partial class SteamReflectionHelper
     {
-        // Reflection types and methods for ETG's Steamworks
+        // Reflection types and methods for Steamworks
         private static Type steamUserType;
         private static Type steamFriendsType;
         private static Type steamNetworkingType;
@@ -16,6 +16,9 @@ namespace WarmSnowTogether.Networking.Steam
         private static Type lobbyEnterCallbackType;
         private static Type lobbyCreatedCallbackType;
         private static Type lobbyDataUpdateCallbackType;
+        private static Type cSteamIdType;
+        private static ConstructorInfo cSteamIdUlongCtor;
+        private static FieldInfo cSteamIdValueField;
 
         // Reflected methods
         private static MethodInfo getSteamIdMethod;
@@ -76,10 +79,11 @@ namespace WarmSnowTogether.Networking.Steam
         public static Type LobbyEnterCallbackType => lobbyEnterCallbackType;
         public static Type LobbyCreatedCallbackType => lobbyCreatedCallbackType;
         public static Type LobbyDataUpdateCallbackType => lobbyDataUpdateCallbackType;
+        public static Type CSteamIdType => cSteamIdType;
 
         private static Type gameLobbyJoinRequestedCallbackType;
         public static Type GameLobbyJoinRequestedCallbackType => gameLobbyJoinRequestedCallbackType;
-        
+
         private static MethodInfo getLobbyMemberCountMethod;
         private static MethodInfo getLobbyMemberByIndexMethod;
 

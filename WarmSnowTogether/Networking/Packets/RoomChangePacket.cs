@@ -8,7 +8,7 @@ namespace WarmSnowTogether.Networking.Packets
     {
         public PacketType Type => PacketType.RoomChange;
         public string RoomName;
-        public void Serialize(BinaryWriter w) => w.Write(RoomName);
+        public void Serialize(BinaryWriter w) => w.Write(RoomName ?? string.Empty);
         public void Deserialize(BinaryReader r) => RoomName = r.ReadString();
     }
 }

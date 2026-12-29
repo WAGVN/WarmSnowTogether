@@ -39,7 +39,17 @@ namespace WarmSnowTogether.Networking.Sync
     private void Awake()
     {
       if (_instance == null) _instance = this;
+      else if (_instance != this)
+      {
+        Destroy(gameObject);
+        return;
+      }
       Logger.LogInfo("[WST][LoadingSync] loading sync manager activated");
+    }
+
+    public void Reset()
+    {
+      _isClientLoading = false;
     }
 
     public void ApplyLoadingState(bool isLoading)
